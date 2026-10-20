@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { getSecrets, getSettings, normalizeSecrets, normalizeSettings, setSecrets } from "./storage";
+import { getSecrets, getSettings, getVisionUploadOrigins, normalizeSecrets, normalizeSettings, setSecrets, setVisionUploadOrigin, websiteOrigin } from "./storage";
 
 describe("storage normalization", () => {
   beforeEach(() => {
@@ -19,6 +19,38 @@ describe("storage normalization", () => {
     expect(settings.useWebGpu).toBe(false);
     expect(settings.confirmVisionUpload).toBe(false);
     expect(settings.disabledHosts).toEqual(["example.com"]);
+  });
+  it("defaults legacy model settings to low effort and persists explicit choices", async () => {
+    expect(normalizeSettings({ llm: { model: "old-config" } }).llm.reasoningEffort).toBe("low");
+    expect(normalizeSettings({ llm: { reasoningEffort: "invalid" } }).llm.reasoningEffort).toBe("low");
+    for (const reasoningEffort of ["auto", "none", "minimal", "low", "medium", "high", "xhigh", "max"]) {
+      expect(normalizeSettings({ llm: { reasoningEffort } }).llm.reasoningEffort).toBe(reasoningEffort);
+    }
+    vi.mocked(chrome.storage.local.get).mockImplementationOnce(async () => ({ settings: { llm: { reasoningEffort: "none" } } }));
+    expect((await getSettings()).llm.reasoningEffort).toBe("none");
+  });
+  it("migrates old timeout defaults, retains valid values and clamps malformed durations", () => {
+    expect(normalizeSettings({}).llm).toMatchObject({ requestTimeoutSeconds: 180, reviewTimeoutSeconds: 20 });
+    expect(normalizeSettings({ llm: { requestTimeoutSeconds: 300, reviewTimeoutSeconds: 120 } }).llm).toMatchObject({ requestTimeoutSeconds: 300, reviewTimeoutSeconds: 120 });
+    expect(normalizeSettings({ llm: { requestTimeoutSeconds: -1, reviewTimeoutSeconds: 999 } }).llm).toMatchObject({ requestTimeoutSeconds: 15, reviewTimeoutSeconds: 600 });
+    expect(normalizeSettings({ llm: { requestTimeoutSeconds: NaN, reviewTimeoutSeconds: "60" } }).llm).toMatchObject({ requestTimeoutSeconds: 180, reviewTimeoutSeconds: 20 });
+  });
+  it("persists website consent separately and allows it to be revoked", async () => {
+    let origins: string[] = [];
+    vi.mocked(chrome.storage.local.get).mockImplementation(async () => ({ visionUploadOrigins: origins }));
+    vi.mocked(chrome.storage.local.set).mockImplementation(async (value) => { origins = (value as { visionUploadOrigins: string[] }).visionUploadOrigins; });
+    await Promise.all([setVisionUploadOrigin("https://quiz.example.test/path", true), setVisionUploadOrigin("https://other.example.test", true)]);
+    expect(await getVisionUploadOrigins()).toEqual(["https://quiz.example.test", "https://other.example.test"]);
+    expect(websiteOrigin("https://child.quiz.example.test")).not.toBe(origins[0]);
+    expect(websiteOrigin("http://quiz.example.test")).not.toBe(origins[0]);
+    await setVisionUploadOrigin("https://quiz.example.test", false);
+    expect(await getVisionUploadOrigins()).toEqual(["https://other.example.test"]);
+    expect(chrome.storage.local.set).not.toHaveBeenCalledWith(expect.objectContaining({ settings: expect.anything() }));
+  });
+  it("uses one local-file scope for remembered vision consent", async () => {
+    expect(websiteOrigin("file:///tmp/debug-exam.html")).toBe("file://");
+    expect(websiteOrigin("file://")).toBe("file://");
+    expect(websiteOrigin("data:text/html,hello")).toBeUndefined();
   });
 
   it("never exposes malformed session values as credentials", () => {

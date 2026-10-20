@@ -3,6 +3,12 @@ import { DEFAULT_SETTINGS } from "../shared/types";
 import { getModelPermissionOrigins } from "./model-permissions";
 
 describe("model API host permissions", () => {
+  it("ignores an empty or whitespace JEV key and invalid JEV URL when only the ordinary model is configured", () => {
+    const settings = { ...DEFAULT_SETTINGS, jev: { endpoint: "not configured", model: "" }, llm: { ...DEFAULT_SETTINGS.llm, baseUrl: "https://model.example/v1" } };
+    for (const typeSafeApiKey of [undefined, "", "  "]) {
+      expect(getModelPermissionOrigins(settings, { llmApiKey: "ordinary-only", typeSafeApiKey })).toEqual({ origins: ["https://model.example/*"] });
+    }
+  });
   it("requests only the configured OpenRouter origin for a custom JEV endpoint", () => {
     const result = getModelPermissionOrigins({
       ...DEFAULT_SETTINGS,

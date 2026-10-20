@@ -10,13 +10,13 @@ export interface ModelPermissionOrigins {
 /** Returns only the configured model API origins that need optional host access. */
 export function getModelPermissionOrigins(settings: PersistentSettings, secrets: StoredSecrets): ModelPermissionOrigins {
   const origins: string[] = [];
-  if (secrets.typeSafeApiKey) {
+  if (secrets.typeSafeApiKey?.trim()) {
     const endpoint = settings.jev.endpoint.trim();
     const invalidEndpoint = validateJevEndpoint(endpoint);
     if (invalidEndpoint) return { origins: [], error: invalidEndpoint };
     origins.push(`${new URL(endpoint).origin}/*`);
   }
-  if (secrets.llmApiKey) {
+  if (secrets.llmApiKey?.trim()) {
     const baseUrl = settings.llm.baseUrl.trim();
     const invalidBaseUrl = validateLlmBaseUrl(baseUrl);
     if (invalidBaseUrl) return { origins: [], error: invalidBaseUrl };

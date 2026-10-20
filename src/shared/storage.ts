@@ -1,6 +1,33 @@
-import { DEFAULT_SETTINGS, type PersistentSettings, type StoredSecrets } from "./types";
+import { DEFAULT_SETTINGS, REASONING_EFFORTS, type ReasoningEffort, type PersistentSettings, type StoredSecrets } from "./types";
+import { timeoutSeconds } from "./model-timeouts";
 
 type UnknownRecord = Record<string, unknown>;
+
+export function websiteOrigin(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  if (value === "file://" || value === "file:///") return "file://";
+  try {
+    const url = new URL(value);
+    if (url.protocol === "file:" && !url.username && !url.password) return "file://";
+    return ["https:", "http:"].includes(url.protocol) && !url.username && !url.password ? url.origin : undefined;
+  } catch { return undefined; }
+}
+export async function getVisionUploadOrigins(): Promise<string[]> {
+  const { visionUploadOrigins } = await chrome.storage.local.get("visionUploadOrigins");
+  return Array.isArray(visionUploadOrigins) ? [...new Set(visionUploadOrigins.map(websiteOrigin).filter((origin): origin is string => !!origin))] : [];
+}
+let visionConsentWrite = Promise.resolve();
+export async function setVisionUploadOrigin(value: string, allow: boolean): Promise<void> {
+  const origin = websiteOrigin(value);
+  if (!origin) throw new Error("无法确认当前网站，未保存上传授权。");
+  const write = visionConsentWrite.then(async () => {
+    const origins = new Set(await getVisionUploadOrigins());
+    if (allow) origins.add(origin); else origins.delete(origin);
+    await chrome.storage.local.set({ visionUploadOrigins: [...origins] });
+  });
+  visionConsentWrite = write.catch(() => undefined);
+  await write;
+}
 
 function record(value: unknown): UnknownRecord { return value && typeof value === "object" && !Array.isArray(value) ? value as UnknownRecord : {}; }
 function text(value: unknown, fallback: string): string { return typeof value === "string" && value.trim() ? value.trim() : fallback; }
@@ -22,7 +49,10 @@ export function normalizeSettings(value: unknown): PersistentSettings {
       baseUrl: text(llm.baseUrl, DEFAULT_SETTINGS.llm.baseUrl),
       model: text(llm.model, DEFAULT_SETTINGS.llm.model),
       vision: capability(llm.vision, DEFAULT_SETTINGS.llm.vision),
-      structuredOutput: capability(llm.structuredOutput, DEFAULT_SETTINGS.llm.structuredOutput)
+      structuredOutput: capability(llm.structuredOutput, DEFAULT_SETTINGS.llm.structuredOutput),
+      reasoningEffort: REASONING_EFFORTS.includes(llm.reasoningEffort as ReasoningEffort) ? llm.reasoningEffort as ReasoningEffort : DEFAULT_SETTINGS.llm.reasoningEffort,
+      requestTimeoutSeconds: timeoutSeconds(llm.requestTimeoutSeconds, 180, 15),
+      reviewTimeoutSeconds: timeoutSeconds(llm.reviewTimeoutSeconds, 20, 5)
     },
     ocrThreshold: Number.isFinite(threshold) ? Math.min(0.95, Math.max(0.5, threshold)) : DEFAULT_SETTINGS.ocrThreshold,
     useWebGpu: raw.useWebGpu === true,
