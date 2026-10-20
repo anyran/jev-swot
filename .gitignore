@@ -7,3 +7,4 @@ release/
 **/@eaDir/
 public/models/*.onnx
 public/models/ppocrv5-dict.txt
+.vitest/

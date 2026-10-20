@@ -3,10 +3,12 @@ import { LlmError, answerWithLlm, answerWithRawText, answerWithVision, parseJson
 import type { ExtractedQuestion, LLMSettings } from "../shared/types";
 
 const settings: LLMSettings = { baseUrl: "https://example.test/v1", model: "model", vision: "auto", structuredOutput: "auto" };
-const response = (data: object) => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(data) } }] }), { status: 200 });
+const questionOutput = (overrides: object = {}) => ({ questionType: "single", stem: "q", options: [{ label: "A", text: "x" }, { label: "B", text: "y" }], context: "", visualDependency: false, visualDependencyReason: "", ignoredText: "", stemLineIds: [], optionLineIds: [], ignoredLineIds: [], ...overrides });
+const response = (data: object) => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify("stem" in data ? questionOutput(data) : data) } }] }), { status: 200 });
 function mockCheckedAnswer(answer: object, labels = ["B"]) {
   vi.stubGlobal("fetch", vi.fn(async (_url, init) => {
     const body = JSON.parse(init.body as string);
+    if (body.messages[0].content.includes("先确定题目边界")) { const { stemLineIds: _stem, optionLineIds: _option, ignoredLineIds: _ignored, ...parsed } = questionOutput(); return response(parsed); }
     return response(body.messages[0].content.includes("独立复核者")
       ? { verdict: "consistent", answerOptionLabels: labels, reason: "答案与题目要求及解析一致。" } : answer);
   }));
@@ -27,7 +29,7 @@ describe("answer consistency review", () => {
   const consistent = { verdict: "consistent", answerOptionLabels: ["D"], reason: "否定问法应选 D，解析支持 D。" };
   const conflict = { verdict: "inconsistent", answerOptionLabels: ["D"], reason: "答案选 D，解析却否定 C，且混淆散文集和散文诗集。" };
   function sequence(...values: object[]) {
-    const mock = vi.fn();
+    const mock = vi.fn<(_url: string, init: { body: string; signal: AbortSignal }) => Promise<Response>>(async () => response(values.at(-1)!));
     values.forEach((value) => mock.mockResolvedValueOnce(response(value)));
     vi.stubGlobal("fetch", mock);
     return mock;
@@ -56,14 +58,14 @@ describe("answer consistency review", () => {
     expect(await answerWithLlm({ ...question, questionType: "multiple" }, settings, "secret")).toMatchObject({ answerLabels: ["A", "D"], consistency: "checked" });
   });
   it.each(["inconsistent", "uncertain"])("withholds an answer after a known conflict when reconsideration remains %s", async (verdict) => {
-    const mock = sequence(draft, conflict, draft, { ...conflict, verdict });
+    const mock = sequence(draft, conflict, draft, { ...conflict, verdict }, draft, { ...conflict, verdict }, draft, { ...conflict, verdict });
     await expect(answerWithLlm(question, settings, "secret")).rejects.toMatchObject({ name: "AnswerConsistencyError", retryable: false, message: expect.stringContaining("需复核") });
-    expect(mock).toHaveBeenCalledTimes(4);
+    expect(mock).toHaveBeenCalledTimes(8);
   });
-  it.each([{}, { verdict: "consistent", answerOptionLabels: ["D"] }, { ...consistent, answerOptionLabels: ["Z"] }, { ...consistent, answerOptionLabels: ["C", "D"] }])("marks an invalid review as unverified without claiming a contradiction: %j", async (review) => {
+  it.each([{}, { verdict: "consistent", answerOptionLabels: ["D"] }, { ...consistent, answerOptionLabels: ["Z"] }, { ...consistent, answerOptionLabels: ["C", "D"] }])("retries an invalid review three times before rejecting: %j", async (review) => {
     sequence(corrected, review);
-    expect(await answerWithLlm(question, settings, "secret")).toMatchObject({ answerLabels: ["D"], consistency: "unverified", reviewWarning: expect.stringContaining("仅供参考") });
-    expect(fetch).toHaveBeenCalledTimes(2);
+    await expect(answerWithLlm(question, settings, "secret")).rejects.toMatchObject({ name: "LlmOutputError", message: expect.stringContaining("已重试 3 次") });
+    expect(fetch).toHaveBeenCalledTimes(5);
   });
   it("accepts scalar full-width labels in an otherwise valid review", async () => {
     sequence({ ...corrected, answerOptionIds: "选项Ｄ）" }, { ...consistent, answerOptionLabels: "（Ｄ）" });
@@ -74,9 +76,9 @@ describe("answer consistency review", () => {
     expect(await answerWithLlm(question, settings, "secret")).toMatchObject({ answerOptionIds: ["option_4"], consistency: "checked" });
   });
   it("does not turn uncertainty with a different tentative answer into a confirmed conflict", async () => {
-    sequence(corrected, { verdict: "uncertain", answerOptionLabels: ["C"], reason: "图片太模糊，无法核实。" });
-    expect(await answerWithLlm(question, settings, "secret")).toMatchObject({ answerLabels: ["D"], consistency: "unverified", reviewWarning: expect.stringContaining("图片太模糊") });
-    expect(fetch).toHaveBeenCalledTimes(2);
+    sequence(corrected, { verdict: "uncertain", answerOptionLabels: ["C"], reason: "图片太模糊，无法核实。" }, corrected).mockResolvedValueOnce(new Response("busy", { status: 503 }));
+    expect(await answerWithLlm(question, settings, "secret")).toMatchObject({ answerLabels: ["D"], consistency: "unverified", reviewWarning: expect.stringContaining("仅供参考") });
+    expect(fetch).toHaveBeenCalledTimes(4);
   });
   it("keeps an explicit conflict blocking even when its other review fields are incomplete", async () => {
     sequence(corrected, { verdict: "inconsistent", reason: "答案与解析矛盾。" });
@@ -90,10 +92,10 @@ describe("answer consistency review", () => {
     sequence(corrected).mockResolvedValueOnce(new Response("busy", { status: 503 }));
     expect(await answerWithLlm(question, settings, "secret")).toMatchObject({ answerLabels: ["D"], consistency: "unverified", reviewWarning: expect.stringContaining("仅供参考") });
   });
-  it("does not re-answer when review has no different answer or concrete conflict", async () => {
-    const mock = sequence(corrected, { ...consistent, verdict: "uncertain", reason: "无法进一步核实全部细节。" });
-    expect(await answerWithLlm(question, settings, "secret")).toMatchObject({ consistency: "unverified", reviewWarning: expect.stringContaining("无法进一步核实") });
-    expect(mock).toHaveBeenCalledTimes(2);
+  it("feeds uncertain review back to the model and can recover", async () => {
+    const mock = sequence(corrected, { ...consistent, verdict: "uncertain", reason: "无法进一步核实全部细节。" }, corrected, consistent);
+    expect(await answerWithLlm(question, settings, "secret")).toMatchObject({ consistency: "reconsidered" });
+    expect(mock).toHaveBeenCalledTimes(4);
   });
   it("does not release an answer after an identified conflict and a subsequent review outage", async () => {
     sequence(draft, conflict, corrected).mockResolvedValueOnce(new Response("busy", { status: 503 }));
@@ -186,7 +188,7 @@ describe("OpenAI-compatible structured output", () => {
     vi.stubGlobal("fetch", vi.fn(async () => new Response(new ReadableStream({ start(controller) {
       controller.enqueue(new TextEncoder().encode("\n\n"));
       setTimeout(() => {
-        const data = { choices: [{ message: { content: JSON.stringify({ stem: "queued result" }) } }] };
+        const data = { choices: [{ message: { content: JSON.stringify(questionOutput({ stem: "queued result" })) } }] };
         controller.enqueue(new TextEncoder().encode(JSON.stringify(data)));
         controller.close();
       }, 65_000);
@@ -246,7 +248,7 @@ describe("OpenAI-compatible structured output", () => {
   });
   it("parses fenced JSON", () => expect(parseJsonObject("```json\n{\"stem\":\"q\"}\n```")).toMatchObject({ stem: "q" }));
   it("asks the structure model to separate question text from results", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ questionType: "single", stem: "q", context: "", ignoredText: "正确答案：B；解析：…", options: [{ label: "A", text: "x" }, { label: "B", text: "y" }] }) } }] }), { status: 200 })));
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(questionOutput({ questionType: "single", stem: "q", context: "", ignoredText: "正确答案：B；解析：…", options: [{ label: "A", text: "x" }, { label: "B", text: "y" }] })) } }] }), { status: 200 })));
     await structureOcrText("题目\nA. x\nB. y\n正确答案：B\n解析：…", settings, "secret");
     const body = JSON.parse((vi.mocked(fetch).mock.calls[0][1] as RequestInit).body as string);
     expect(body.response_format.json_schema.schema.required).toContain("ignoredText");
@@ -254,7 +256,7 @@ describe("OpenAI-compatible structured output", () => {
     expect(body.messages[0].content).toContain("不能放进 stem、options、context");
   });
   it("keeps model-reported excluded OCR text separate from the question", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ questionType: "single", stem: "q", context: "", ignoredText: "正确答案：B", options: [{ label: "A", text: "x" }, { label: "B", text: "y" }] }) } }] }), { status: 200 })));
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(questionOutput({ questionType: "single", stem: "q", context: "", ignoredText: "正确答案：B", options: [{ label: "A", text: "x" }, { label: "B", text: "y" }] })) } }] }), { status: 200 })));
     const result = await structureOcrText("q\nA. x\nB. y\n正确答案：B", settings, "secret");
     expect(result.ignoredText).toBe("正确答案：B");
     expect(result.stem).toBe("q");
@@ -306,18 +308,22 @@ describe("OpenAI-compatible structured output", () => {
     await expect(answerWithLlm({ source: "dom", questionType: "single", stem: "q", options: [{ id: "option_1", label: "A", text: "x" }, { id: "option_2", label: "B", text: "y" }], sourceRect: { x: 0, y: 0, width: 1, height: 1 }, recognitionConfidence: 1, warnings: [] }, settings, "secret")).rejects.toThrow("不存在的选项");
   });
   it("falls back from json_schema to json_object", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(new Response("unsupported response_format json_schema", { status: 400 })).mockResolvedValueOnce(new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ questionType: "single", stem: "q", context: "", options: [{ label: "A", text: "x" }, { label: "B", text: "y" }] }) } }] }), { status: 200 })));
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(new Response("unsupported response_format json_schema", { status: 400 })).mockResolvedValueOnce(new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(questionOutput({ questionType: "single", stem: "q", context: "", options: [{ label: "A", text: "x" }, { label: "B", text: "y" }] })) } }] }), { status: 200 })));
     const result = await structureOcrText("q A.x B.y", settings, "secret");
     expect(result.stem).toBe("q"); expect(fetch).toHaveBeenCalledTimes(2);
   });
   it("falls back from json_schema on a provider's 422 schema rejection", async () => {
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(new Response("json_schema is not supported", { status: 422 })).mockResolvedValueOnce(new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ questionType: "single", stem: "q", context: "", options: [{ label: "A", text: "x" }, { label: "B", text: "y" }] }) } }] }), { status: 200 })));
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(new Response("json_schema is not supported", { status: 422 })).mockResolvedValueOnce(new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(questionOutput({ questionType: "single", stem: "q", context: "", options: [{ label: "A", text: "x" }, { label: "B", text: "y" }] })) } }] }), { status: 200 })));
     const result = await structureOcrText("q A.x B.y", settings, "secret");
     expect(result.stem).toBe("q"); expect(fetch).toHaveBeenCalledTimes(2);
   });
   it("sends OCR text-box coordinates to the structure model", async () => {
-    vi.stubGlobal("fetch", vi.fn(async () => new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ questionType: "single", stem: "q", context: "", options: [{ label: "A", text: "x" }, { label: "B", text: "y" }] }) } }] }), { status: 200 })));
-    await structureOcrText("q\nA. x\nB. y", settings, "secret", undefined, [{ x: 1, y: 2, width: 20, height: 8, text: "q", confidence: .9 }]);
+    vi.stubGlobal("fetch", vi.fn(async () => response(questionOutput({ stemLineIds: ["line_1"], optionLineIds: ["line_2", "line_3"] }))));
+    await structureOcrText("q\nA. x\nB. y", settings, "secret", undefined, [
+      { x: 1, y: 2, width: 20, height: 8, text: "q", confidence: .9 },
+      { x: 1, y: 22, width: 20, height: 8, text: "A. x", confidence: .9 },
+      { x: 1, y: 42, width: 20, height: 8, text: "B. y", confidence: .9 }
+    ]);
     const body = JSON.parse((vi.mocked(fetch).mock.calls[0][1] as RequestInit).body as string);
     expect(JSON.parse(body.messages[1].content).boxes[0]).toMatchObject({ text: "q", x: 1, y: 2 });
   });
@@ -470,11 +476,11 @@ describe("compatible provider output recovery", () => {
     expect(repair.messages.at(-1).content).toContain("不要重新解题");
     expect(mock).toHaveBeenCalledTimes(3);
   });
-  it("marks an unreadable review unverified after exactly one format repair", async () => {
-    const mock = vi.fn().mockResolvedValueOnce(response(answer)).mockResolvedValueOnce(raw("无法输出JSON")).mockResolvedValueOnce(raw("仍然无法输出JSON"));
+  it("rejects an unreadable review after three feedback retries", async () => {
+    const mock = vi.fn(async () => raw("仍然无法输出JSON")).mockResolvedValueOnce(response(answer)).mockResolvedValueOnce(raw("无法输出JSON"));
     vi.stubGlobal("fetch", mock);
-    expect(await answerWithRawText("哪个是偶数？ A.3 B.4", settings, "secret")).toMatchObject({ consistency: "unverified", reviewWarning: expect.stringContaining("格式") });
-    expect(mock).toHaveBeenCalledTimes(3);
+    await expect(answerWithRawText("哪个是偶数？ A.3 B.4", settings, "secret")).rejects.toThrow("已重试 3 次");
+    expect(mock).toHaveBeenCalledTimes(5);
   });
   it("normalizes separated labels without splitting option text", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response({ ...answer, answerOptionLabels: "Ａ、Ｂ" })).mockResolvedValueOnce(response({ ...review, answerOptionLabels: ["B", "A"] })));
@@ -482,11 +488,11 @@ describe("compatible provider output recovery", () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response({ ...answer, answerOptionLabels: "print(a, b)" })).mockResolvedValueOnce(response({ ...review, answerOptionLabels: ["print(a, b)"] })));
     expect(await answerWithRawText("请选择代码", settings, "secret")).toMatchObject({ answerLabels: ["print(a, b)"], consistency: "checked" });
   });
-  it("reports truncated output without silently retrying it", async () => {
-    const mock = vi.fn().mockResolvedValueOnce(raw('{"answerOptionLabels":', "length"));
+  it("feeds truncation back three times and then stops", async () => {
+    const mock = vi.fn(async () => raw('{"answerOptionLabels":', "length"));
     vi.stubGlobal("fetch", mock);
     await expect(answerWithVision("data:image/png;base64,AA==", settings, "secret")).rejects.toThrow("被截断");
-    expect(mock).toHaveBeenCalledTimes(1);
+    expect(mock).toHaveBeenCalledTimes(4);
   });
   it("parses nested objects and braces inside strings", () => {
     expect(parseJsonObject('结果：{"stem":"if (x) { return \\\"}\\\"; }", "extra":{"x":1}}')).toMatchObject({ extra: { x: 1 } });
@@ -494,5 +500,113 @@ describe("compatible provider output recovery", () => {
   });
   it.each(['<think>{"stem":"思考中的对象"}', '{"stem":"q"} {"stem":"other"}', '[{"stem":"q"}]', 'null'])("rejects ambiguous or non-final JSON: %s", (content) => {
     expect(() => parseJsonObject(content)).toThrow(LlmError);
+  });
+});
+
+describe("bounded generate/validate/feedback loop", () => {
+  const question: ExtractedQuestion = { source: "dom", questionType: "single", stem: "哪个是偶数？", options: [{ id: "option_1", label: "A", text: "3" }, { id: "option_2", label: "B", text: "4" }], sourceRect: { x: 0, y: 0, width: 10, height: 10 }, recognitionConfidence: 1, warnings: [] };
+  const answer = { answerOptionIds: ["option_2"], explanation: "4 是偶数。", knowledgePoints: ["偶数"], uncertainty: "低" };
+  const review = { verdict: "consistent", answerOptionLabels: ["B"], reason: "答案与解析一致。" };
+  const conflict = { ...review, verdict: "inconsistent", reason: "答案与解析存在具体矛盾，需要重新检查。" };
+  const raw = (content: string) => new Response(JSON.stringify({ choices: [{ message: { content } }] }));
+  const bodies = () => vi.mocked(fetch).mock.calls.map(([, init]) => JSON.parse(init!.body as string));
+  it("can recover on the third retry and feeds each concrete error back", async () => {
+    vi.stubGlobal("fetch", vi.fn()
+      .mockResolvedValueOnce(raw("不是JSON"))
+      .mockResolvedValueOnce(response({ ...answer, answerOptionIds: ["option_9"] }))
+      .mockResolvedValueOnce(response({ ...answer, explanation: " " }))
+      .mockResolvedValueOnce(response(answer))
+      .mockResolvedValueOnce(response(review)));
+    expect(await answerWithLlm(question, settings, "secret")).toMatchObject({ answerLabels: ["B"], consistency: "checked" });
+    const requests = bodies();
+    expect(requests).toHaveLength(5);
+    const feedback = requests.slice(1, 4).map(body => JSON.parse(body.messages.at(-1).content));
+    expect(feedback.map(item => item.retry)).toEqual([1, 2, 3]);
+    expect(feedback[0].validationErrors.join()).toContain("JSON");
+    expect(feedback[1].validationErrors.join()).toContain("不存在的选项");
+    expect(feedback[2].validationErrors.join()).toContain("explanation");
+    for (const request of requests) expect(JSON.parse(request.messages[1].content).stem).toBe(question.stem);
+  });
+  it.each([
+    {},
+    { answerOptionIds: ["option_2"], explanation: 42, knowledgePoints: [], uncertainty: "低" },
+    { ...answer, answerOptionIds: [] },
+    { ...answer, answerOptionIds: ["option_1", "option_2"] },
+    { ...answer, knowledgePoints: "不是数组" }
+  ])("stops after the initial output and three invalid regenerations: %j", async invalid => {
+    vi.stubGlobal("fetch", vi.fn(async () => response(invalid)));
+    await expect(answerWithLlm(question, settings, "secret")).rejects.toMatchObject({ name: "LlmOutputError", retryable: false, message: expect.stringContaining("已重试 3 次") });
+    expect(fetch).toHaveBeenCalledTimes(4);
+    expect(bodies().some(body => body.messages[0].content.includes("独立复核者"))).toBe(false);
+  });
+  it("can resolve consistency on the third regeneration and reviews it again", async () => {
+    const mock = vi.fn();
+    for (let attempt = 0; attempt < 4; attempt++) mock.mockResolvedValueOnce(response(answer)).mockResolvedValueOnce(response(attempt === 3 ? review : conflict));
+    vi.stubGlobal("fetch", mock);
+    expect(await answerWithLlm(question, settings, "secret")).toMatchObject({ consistency: "reconsidered", answerLabels: ["B"] });
+    expect(mock).toHaveBeenCalledTimes(8);
+    const feedback = bodies().filter(body => body.messages.some((message: { role: string }) => message.role === "assistant"));
+    expect(feedback.map(body => JSON.parse(body.messages.at(-1).content).retry)).toEqual([1, 2, 3]);
+  });
+  it("shares the retry budget across syntax, answer mapping, and consistency failures", async () => {
+    vi.stubGlobal("fetch", vi.fn()
+      .mockResolvedValueOnce(raw("invalid JSON"))
+      .mockResolvedValueOnce(response(answer))
+      .mockResolvedValueOnce(response(conflict))
+      .mockResolvedValueOnce(response({ ...answer, answerOptionIds: ["option_9"] }))
+      .mockResolvedValueOnce(response(answer))
+      .mockResolvedValueOnce(response(conflict)));
+    await expect(answerWithLlm(question, settings, "secret")).rejects.toMatchObject({ name: "AnswerConsistencyError", message: expect.stringContaining("已重试 3 次") });
+    expect(fetch).toHaveBeenCalledTimes(6);
+  });
+  it("repairs missing review fields before accepting the answer", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response(answer)).mockResolvedValueOnce(response({ ...review, reason: undefined })).mockResolvedValueOnce(response(review)));
+    expect(await answerWithLlm(question, settings, "secret")).toMatchObject({ consistency: "checked" });
+    expect(JSON.parse(bodies()[2].messages.at(-1).content).validationErrors.join()).toContain("reason");
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+  it("keeps a conflict blocking if malformed review feedback is followed by an outage", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response(answer)).mockResolvedValueOnce(response({ verdict: "inconsistent", reason: "明确矛盾" })).mockResolvedValueOnce(new Response("busy", { status: 503 })));
+    await expect(answerWithLlm(question, settings, "secret")).rejects.toThrow("已发现答案与解析存在冲突");
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+  it("cancels during feedback regeneration without using the remaining attempts", async () => {
+    const controller = new AbortController();
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(raw("invalid JSON")).mockImplementationOnce(async () => { controller.abort(); throw new DOMException("cancelled", "AbortError"); }));
+    await expect(answerWithLlm(question, settings, "secret", controller.signal)).rejects.toThrow("已取消");
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+  it("keeps the original deadline across validation retries", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("fetch", vi.fn().mockImplementationOnce(() => new Promise(resolve => setTimeout(() => resolve(raw("invalid JSON")), 10_000))).mockImplementationOnce((_url, init) => new Promise((_resolve, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true }))));
+    const pending = expect(answerWithLlm(question, { ...settings, requestTimeoutSeconds: 15 }, "secret")).rejects.toMatchObject({ name: "LlmTimeoutError", message: expect.stringContaining("15 秒") });
+    await vi.advanceTimersByTimeAsync(15_001);
+    await pending;
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it("does not turn authentication failure into a validation retry", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("invalid key", { status: 401 })));
+    await expect(answerWithLlm(question, settings, "secret")).rejects.toMatchObject({ status: 401 });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+  it("feeds OCR evidence and duplicate option labels back before accepting structure", async () => {
+    const boxes = ["q", "A. x", "B. y"].map((text, index) => ({ x: 0, y: index * 20, width: 100, height: 10, text, confidence: .9 }));
+    const valid = questionOutput({ stemLineIds: ["line_1"], optionLineIds: ["line_2", "line_3"] });
+    vi.stubGlobal("fetch", vi.fn()
+      .mockResolvedValueOnce(response({ ...valid, optionLineIds: ["line_2", "line_404"] }))
+      .mockResolvedValueOnce(response({ ...valid, options: [{ label: "A", text: "x" }, { label: "A", text: "y" }] }))
+      .mockResolvedValueOnce(response(valid)));
+    expect(await structureOcrText("q\nA. x\nB. y", settings, "secret", undefined, boxes)).toMatchObject({ optionLineIds: ["line_2", "line_3"] });
+    expect(bodies()[1].messages.at(-1).content).toContain("line_404");
+    expect(bodies()[2].messages.at(-1).content).toContain("选项标签重复");
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+  it("reuses every authorized image tile during structure feedback", async () => {
+    const images = [{ imageDataUrl: "data:image/png;base64,AA==", rect: question.sourceRect }, { imageDataUrl: "data:image/png;base64,BB==", rect: { ...question.sourceRect, y: 8 } }];
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response(questionOutput({ visualDependency: true, context: "" }))).mockResolvedValueOnce(response(questionOutput({ visualDependency: true, context: "三角形三边分别为3、4、5。" }))));
+    expect(await recognizeWithVision(images, settings, "secret")).toMatchObject({ visualDependency: true });
+    for (const body of bodies()) expect(body.messages[1].content.filter((part: { type: string }) => part.type === "image_url").map((part: { image_url: { url: string } }) => part.image_url.url)).toEqual(images.map(image => image.imageDataUrl));
+    expect(bodies()[1].messages.at(-1).content).toContain("context");
   });
 });

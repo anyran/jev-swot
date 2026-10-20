@@ -32,7 +32,7 @@ try {
   await browser.installExtension(extension);
   const target = await browser.waitForTarget(target=>target.type()==="service_worker"&&target.url().includes("background.js"),{timeout:60000});
   const worker = await target.createCDPSession(), requests=[], reviews=[], heldReviews=[];
-  let reviewMode="consistent", holdReview=false, wrongDraft=false;
+  let reviewMode="consistent", holdReview=false, wrongDraft=false, invalidAnswerOutputs=0, invalidReviewOutputs=0;
   const reply=async(event,data)=>worker.send("Fetch.fulfillRequest",{requestId:event.requestId,responseCode:200,responseHeaders:[{name:"content-type",value:"application/json"}],body:Buffer.from(JSON.stringify({choices:[{message:{content:JSON.stringify(data)}}]})).toString("base64")});
   const reviewReply=payload=>{
     const checked=consistentAnswerReview(payload);
@@ -44,6 +44,7 @@ try {
     const payload=JSON.parse(event.request.postData);
     if(isAnswerReview(payload)){
       reviews.push(payload);
+      if(invalidReviewOutputs>0){invalidReviewOutputs--;void reply(event,{verdict:"consistent",answerOptionLabels:["D"]});return;}
       if(reviewMode==="unavailable") {
         void worker.send("Fetch.fulfillRequest",{requestId:event.requestId,responseCode:503,body:Buffer.from("review temporarily unavailable").toString("base64")});
         return;
@@ -58,6 +59,7 @@ try {
       ? {questionType:"single",stem:"tp1=(1,2,3)，向元组添加4的方法是？",options:[{label:"A",text:"append"},{label:"B",text:"insert"},{label:"C",text:"extend"},{label:"D",text:"以上方法都不对"}],context:"",visualDependency:false,visualDependencyReason:"",ignoredText:"参考答案 D"}
       : {answerOptionLabels:["D"],explanation:"元组不可变。",knowledgePoints:["Python 元组"],uncertainty:"Mocked model"};
     if(wrongDraft&&!payload.messages.some(message=>message.role==="assistant"))Object.assign(data,{answerOptionIds:["option_3"],answerOptionLabels:["C"],explanation:"Contradictory draft must never be displayed."});
+    if(invalidAnswerOutputs>0){invalidAnswerOutputs--;Object.assign(data,{explanation:undefined,knowledgePoints:"not an array"});}
     void reply(event,data);
   });
   const options=await browser.newPage();
@@ -232,10 +234,31 @@ try {
   const failedBefore=requests.length,failedReviews=reviews.length;
   await trigger();await expandCompactFailure(session);await until(async()=>(await text()).includes("允许本次上传"),"unresolved review consent");await click("允许本次上传");
   await expandCompactFailure(session);await until(async()=>(await text()).includes("需复核"),"unresolved consistency");
-  if(requests.length!==failedBefore+2||reviews.length!==failedReviews+2||(await text()).includes("答案 D"))throw new Error("Unresolved vision answer escaped through OCR or became visible");
+  if(requests.length!==failedBefore+4||reviews.length!==failedReviews+4||(await text()).includes("答案 D"))throw new Error("Unresolved vision answer escaped through OCR or became visible");
   await click("×");
   if(await quiz.$('[data-jev-swot-root]'))throw new Error("Review failure could not be dismissed");
   console.log("Consistency smoke: unresolved vision contradiction shows review required, no OCR bypass, close works");
+  reviewMode="consistent";wrongDraft=false;
+  for(const phase of ["answer","review"]){
+    await quiz.goto(`http://127.0.0.1:${server.address().port}/dom`,{waitUntil:"networkidle0"});await quiz.bringToFront();
+    invalidAnswerOutputs=phase==="answer"?3:0;invalidReviewOutputs=phase==="review"?2:0;
+    const before=requests.length,reviewBefore=reviews.length;
+    await trigger();await until(async()=>(await text()).includes("答案 D"),`${phase} validation recovery`);
+    if(requests.length!==before+(phase==="answer"?4:1)||reviews.length!==reviewBefore+(phase==="review"?3:1))throw new Error("Validation retry count was not bounded");
+    const retried=phase==="answer"?requests.slice(before+1):reviews.slice(reviewBefore+1);
+    for(const payload of retried){const feedback=JSON.parse(payload.messages.at(-1).content);if(!feedback.validationErrors?.length||feedback.maxRetries!==3)throw new Error("Validation feedback omitted concrete errors or retry limit");}
+    console.log(`Validation loop smoke: ${phase} output corrected, bounded retries, concrete error feedback, answer released only after review`);
+  }
+  await quiz.goto(`http://127.0.0.1:${server.address().port}/incomplete`,{waitUntil:"networkidle0"});await quiz.bringToFront();
+  invalidAnswerOutputs=4;
+  const exhaustedBefore=requests.length,exhaustedReviews=reviews.length;
+  await trigger();await expandCompactFailure(session);await click("允许本次上传");
+  await expandCompactFailure(session);await until(async()=>(await text()).includes("已重试 3 次"),"validation exhaustion details");
+  if(requests.length!==exhaustedBefore+4||reviews.length!==exhaustedReviews)throw new Error("Invalid output exhausted its budget but started another answer/review/OCR task");
+  const retryImages=payload=>JSON.stringify(payload.messages[1].content.filter(part=>part.type==="image_url"));
+  const originalImages=retryImages(requests[exhaustedBefore]);
+  if(requests.slice(exhaustedBefore).some(payload=>retryImages(payload)!==originalImages))throw new Error("Validation retry did not reuse the authorized pixels");
+  console.log("Validation loop smoke: initial output plus three retries, final error stays compact, same authorized images reused, no OCR bypass");
   await quiz.goto(`http://127.0.0.1:${server.address().port}/dom`,{waitUntil:"networkidle0"});await quiz.bringToFront();
   reviewMode="correct";wrongDraft=true;holdReview=true;
   const cancelBefore=requests.length;

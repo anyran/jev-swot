@@ -1,12 +1,23 @@
 import type { DirectAnswerResult, ExtractedQuestion, LLMSettings, OcrTextBox, ProbabilityResult, VisionImage } from "../shared/types";
 import { groupOcrBoxes, parseQuestionText } from "./question";
 import { modelRequestTimeoutMs, modelReviewTimeoutMs } from "../shared/model-timeouts";
+import { validateOutput, type OutputSchema } from "./output-validation";
+import { hasOcrBoundaryEvidence } from "./recognition";
 
 export class LlmError extends Error {
   constructor(message: string, public status?: number, public unsupportedVision = false, public retryable = false) { super(message); }
 }
 /** Output/format failures are not evidence of an incorrect answer. */
-class LlmOutputError extends LlmError {}
+export class LlmOutputError extends LlmError {
+  constructor(message: string, public validationErrors = [message]) { super(message); this.name = "LlmOutputError"; }
+}
+const MAX_VALIDATION_RETRIES = 3;
+type RetryBudget = { retries: number };
+type OutputValidation = {
+  budget?: RetryBudget;
+  validate?: (data: Record<string, unknown>) => void;
+  onInvalid?: (data: Record<string, unknown> | undefined) => void;
+};
 export class LlmTimeoutError extends LlmError {
   constructor(timeoutMs: number) {
     super(`模型请求超时（等待上限 ${Math.max(1, Math.ceil(timeoutMs / 1000))} 秒）。本次请求已停止，未自动重发；可在普通大模型设置中延长等待上限后重试。`, undefined, false, true);
@@ -37,20 +48,20 @@ function questionSchema(lineEvidence = false) {
   const required = ["questionType", "stem", "options", "context", "visualDependency", "visualDependencyReason", "ignoredText"];
   const properties: Record<string, unknown> = {
     questionType: { type: "string", enum: ["single", "multiple", "unknown"] },
-    stem: { type: "string" },
+    stem: { type: "string", minLength: 1 },
     context: { type: "string" },
     visualDependency: { type: "boolean" },
     visualDependencyReason: { type: "string" },
     ignoredText: { type: "string" },
     options: {
       type: "array",
-      minItems: 0,
+      minItems: 2,
       maxItems: 255,
       items: {
         type: "object",
         additionalProperties: false,
         required: ["label", "text"],
-        properties: { label: { type: "string" }, text: { type: "string" } }
+        properties: { label: { type: "string", minLength: 1 }, text: { type: "string", minLength: 1 } }
       }
     }
   };
@@ -80,8 +91,8 @@ function directAnswerSchema() {
       additionalProperties: false,
       required: ["answerOptionIds", "explanation", "knowledgePoints", "uncertainty"],
       properties: {
-        answerOptionIds: { type: "array", minItems: 0, maxItems: 255, items: { type: "string" } },
-        explanation: { type: "string" },
+        answerOptionIds: { type: "array", minItems: 1, maxItems: 255, items: { type: "string", minLength: 1 } },
+        explanation: { type: "string", minLength: 1 },
         knowledgePoints: { type: "array", maxItems: 8, items: { type: "string" } },
         uncertainty: { type: "string" }
       }
@@ -97,8 +108,8 @@ function rawAnswerSchema() {
       additionalProperties: false,
       required: ["answerOptionLabels", "explanation", "knowledgePoints", "uncertainty"],
       properties: {
-        answerOptionLabels: { type: "array", minItems: 1, maxItems: 255, items: { type: "string" } },
-        explanation: { type: "string" },
+        answerOptionLabels: { type: "array", minItems: 1, maxItems: 255, items: { type: "string", minLength: 1 } },
+        explanation: { type: "string", minLength: 1 },
         knowledgePoints: { type: "array", maxItems: 8, items: { type: "string" } },
         uncertainty: { type: "string" }
       }
@@ -117,8 +128,8 @@ function answerReviewSchema() {
       required: ["verdict", "answerOptionLabels", "reason"],
       properties: {
         verdict: { type: "string", enum: ["consistent", "inconsistent", "uncertain"] },
-        answerOptionLabels: { type: "array", minItems: 1, maxItems: 255, items: { type: "string" } },
-        reason: { type: "string" }
+        answerOptionLabels: { type: "array", minItems: 1, maxItems: 255, items: { type: "string", minLength: 1 } },
+        reason: { type: "string", minLength: 1 }
       }
     }
   };
@@ -294,44 +305,93 @@ function visionRejected(status: number, detail: string): boolean {
   // A generic "does not support" often refers to json_schema, not images.
   return [400, 415, 422].includes(status) && (status === 415 || /image|vision|multimodal|image_url|content.*(?:type|image|string|array)|expected.*string.*(?:array|object)|unsupported.*(?:input|content)|invalid.*(?:content|modality)|only.*text|text.?only|modalit/i.test(detail));
 }
-async function structuredJson(messages: Message[], settings: LLMSettings, apiKey: string, schema: object, signal?: AbortSignal, visionRequest = false, timeoutMs = modelRequestTimeoutMs(settings)): Promise<{ data: Record<string, unknown>; structuredOutputDetected: "supported" | "unsupported" }> {
-  const formats: Array<object | undefined> = settings.structuredOutput === "unsupported" ? [{ type: "json_object" }, undefined] : [{ type: "json_schema", json_schema: schema }, { type: "json_object" }, undefined];
-  let lastError: LlmError | undefined;
-  const deadline = Date.now() + timeoutMs;
-  const formattedMessages = outputMessages(messages, schema);
-  let repairUsed = false;
-  for (const responseFormat of formats) {
-    const body: Record<string, unknown> = { model: settings.model, temperature: 0, messages: formattedMessages };
-    if (responseFormat) body.response_format = responseFormat;
-    let response = await call(settings, apiKey, body, signal, deadline - Date.now());
-    if (response.ok) {
-      while (response.ok) {
-        const envelope = await response.json().catch(() => { throw new LlmOutputError("接口没有返回有效的 Chat Completions 响应。"); });
-        const choice = envelope?.choices?.[0];
-        if (choice?.finish_reason === "length") throw new LlmOutputError("模型回复被截断，请调整接口输出长度限制后重试。");
-        if (choice?.message?.refusal) throw new LlmOutputError("模型未提供本次请求的结果。");
-        const content = choice?.message?.content;
-        try {
-          return { data: parseJsonObject<Record<string, unknown>>(typeof content === "object" && content !== null && !Array.isArray(content) ? content : textContent(content)), structuredOutputDetected: (responseFormat as { type?: string } | undefined)?.type === "json_schema" ? "supported" : "unsupported" };
-        } catch (error) {
-          if (!(error instanceof LlmOutputError) || repairUsed) throw error;
-          repairUsed = true;
-          body.messages = [...formattedMessages, { role: "assistant", content: textContent(content) || "（空回复）" }, { role: "user", content: "上一条回复无法解析为 JSON。请只修复输出格式，按系统中的字段约定返回完整 JSON；不要重新解题、改变答案或补造题目。" }];
-          response = await call(settings, apiKey, body, signal, deadline - Date.now());
-        }
-      }
-    }
-    const responseText = await response.text().catch(() => "");
-    const rejectedFormat = formatRejected(response.status, responseText);
-    const unsupportedVision = visionRequest && !rejectedFormat && visionRejected(response.status, responseText);
-    if (unsupportedVision) throw new LlmError("当前模型不支持图像输入。", response.status, true, false);
-    lastError = new LlmError(`模型请求失败 (${response.status})${responseText ? `: ${safeProviderDetail(responseText, apiKey)}` : ""}`, response.status, false, response.status === 429 || response.status >= 500);
-    if (!rejectedFormat || !responseFormat) break;
-  }
-  throw lastError ?? new LlmError("模型未返回有效题目结构。");
+function normalizedOutput(data: Record<string, unknown>, schema: OutputSchema): Record<string, unknown> {
+  const normalized = { ...data };
+  if (schema.properties?.answerOptionIds && normalized.answerOptionIds == null && normalized.answerOptionLabels != null) normalized.answerOptionIds = normalized.answerOptionLabels;
+  // Ignore the redundant answer alias some compatible models emit together
+  // with the requested field. Other extra fields are still validated.
+  if (schema.properties?.answerOptionIds) delete normalized.answerOptionLabels;
+  else if (schema.properties?.answerOptionLabels) delete normalized.answerOptionIds;
+  if (schema.properties?.options && !schema.properties.stemLineIds) for (const field of ["stemLineIds", "optionLineIds", "ignoredLineIds"]) delete normalized[field];
+  for (const field of ["answerOptionIds", "answerOptionLabels"]) if (typeof normalized[field] === "string") normalized[field] = optionReferences(normalized[field]);
+  if (typeof normalized.verdict === "string") normalized.verdict = normalized.verdict.trim().toLowerCase();
+  return normalized;
 }
-async function structuredQuestion(messages: Message[], settings: LLMSettings, apiKey: string, signal?: AbortSignal, visionRequest = false, lineEvidence = false): Promise<StructuredQuestionResult> {
-  const result = await structuredJson(messages, settings, apiKey, questionSchema(lineEvidence), signal, visionRequest);
+function validationFailure(budget: RetryBudget, errors: string[]): LlmOutputError {
+  return new LlmOutputError(`模型输出校验失败（已重试 ${budget.retries} 次）：${errors.join("；")}`, errors);
+}
+function nextValidationRetry(budget: RetryBudget, errors: string[]): void {
+  if (budget.retries >= MAX_VALIDATION_RETRIES) throw validationFailure(budget, errors);
+  budget.retries++;
+}
+async function structuredJson(messages: Message[], settings: LLMSettings, apiKey: string, schema: object, signal?: AbortSignal, visionRequest = false, timeoutMs = modelRequestTimeoutMs(settings), validation: OutputValidation = {}): Promise<{ data: Record<string, unknown>; structuredOutputDetected: "supported" | "unsupported" }> {
+  const formats: Array<object | undefined> = settings.structuredOutput === "unsupported" ? [{ type: "json_object" }, undefined] : [{ type: "json_schema", json_schema: schema }, { type: "json_object" }, undefined];
+  const definition = (schema as { schema: OutputSchema }).schema;
+  const deadline = Date.now() + timeoutMs;
+  const budget = validation.budget ?? { retries: 0 };
+  const formattedMessages = outputMessages(messages, schema);
+  let conversation = formattedMessages;
+  let formatIndex = 0;
+  while (true) {
+    if (signal?.aborted) throw new LlmError("模型请求已取消。");
+    const responseFormat = formats[formatIndex];
+    const body: Record<string, unknown> = { model: settings.model, temperature: 0, messages: conversation };
+    if (responseFormat) body.response_format = responseFormat;
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new LlmTimeoutError(timeoutMs);
+    let response: Response;
+    try { response = await call(settings, apiKey, body, signal, remaining); }
+    catch (error) { if (error instanceof LlmTimeoutError) throw new LlmTimeoutError(timeoutMs); throw error; }
+    if (!response.ok) {
+      const detail = await response.text().catch(() => "");
+      const rejectedFormat = formatRejected(response.status, detail);
+      if (rejectedFormat && formatIndex < formats.length - 1) { formatIndex++; continue; }
+      if (visionRequest && !rejectedFormat && visionRejected(response.status, detail)) throw new LlmError("当前模型不支持图像输入。", response.status, true);
+      throw new LlmError(`模型请求失败 (${response.status})${detail ? `: ${safeProviderDetail(detail, apiKey)}` : ""}`, response.status, false, response.status === 429 || response.status >= 500);
+    }
+    const envelope = await response.json().catch(() => undefined);
+    const choice = envelope?.choices?.[0];
+    if (choice?.message?.refusal) throw new LlmError("模型未提供本次请求的结果。");
+    const content = choice?.message?.content;
+    let data: Record<string, unknown> | undefined;
+    try {
+      data = normalizedOutput(parseJsonObject<Record<string, unknown>>(typeof content === "object" && content !== null && !Array.isArray(content) ? content : textContent(content)), definition);
+      const errors = validateOutput(data, definition);
+      if (choice?.finish_reason === "length") errors.unshift("回复被截断，请压缩解析并完整输出必填 JSON 字段");
+      if (errors.length) throw new LlmOutputError(errors.join("；"), errors);
+      validation.validate?.(data);
+      if (signal?.aborted) throw new LlmError("模型请求已取消。");
+      return { data, structuredOutputDetected: (responseFormat as { type?: string } | undefined)?.type === "json_schema" ? "supported" : "unsupported" };
+    } catch (error) {
+      if (signal?.aborted) throw new LlmError("模型请求已取消。");
+      if (!(error instanceof LlmError)) throw error;
+      validation.onInvalid?.(data);
+      const errors = (error instanceof LlmOutputError ? error.validationErrors : [error.message]).slice(0, 8).map(message => message.slice(0, 360));
+      if (choice?.finish_reason === "length" && !errors.some(message => message.includes("被截断"))) errors.unshift("回复被截断，请压缩解析并完整输出 JSON");
+      nextValidationRetry(budget, errors);
+      // Keep the authorized source and the latest failed output; avoid growing
+      // the prompt with every failed attempt. Preserve provider reasoning data.
+      conversation = [...formattedMessages, { ...choice?.message, role: "assistant", content: typeof content === "object" && !Array.isArray(content) && content !== null ? JSON.stringify(content) : textContent(content) || "（空回复）" }, {
+        role: "user", content: JSON.stringify({ task: "上一条输出未通过校验。请根据以下具体错误重新生成完整 JSON；格式错误时不要重新解题或改变原答案，选项映射或语义错误时回到原始题目修正，不要编造不可见内容。", validationErrors: errors, retry: budget.retries, maxRetries: MAX_VALIDATION_RETRIES })
+      }];
+    }
+  }
+}
+async function structuredQuestion(messages: Message[], settings: LLMSettings, apiKey: string, signal?: AbortSignal, visionRequest = false, lineEvidence = false, boxes: OcrTextBox[] = []): Promise<StructuredQuestionResult> {
+  const result = await structuredJson(messages, settings, apiKey, questionSchema(lineEvidence), signal, visionRequest, modelRequestTimeoutMs(settings), { validate: data => {
+    const parsed = data as StructuredQuestionResult;
+    const labels = parsed.options!.map(option => normalizeOptionReference(option.label));
+    if (new Set(labels).size !== labels.length) throw new LlmOutputError("options 中的选项标签重复，请按原始题目区分每个选项");
+    if (parsed.visualDependency && !parsed.context?.trim()) throw new LlmOutputError("visualDependency=true 时，context 必须客观记录可见的图形关系、标注和数值");
+    if (lineEvidence && boxes.length) {
+      const validIds = new Set(groupOcrBoxes(boxes).map(line => line.id));
+      for (const field of ["stemLineIds", "optionLineIds", "ignoredLineIds"] as const) {
+        const invalid = parsed[field]!.filter(id => !validIds.has(id));
+        if (invalid.length) throw new LlmOutputError(`${field} 引用了不存在的 OCR 行：${invalid.join("、")}；有效行：${[...validIds].join("、")}`);
+      }
+      if (!hasOcrBoundaryEvidence(parsed, boxes)) throw new LlmOutputError("OCR 行证据未通过校验：stemLineIds 不能为空，optionLineIds 必须与 options 逐项对应，题干/选项/排除行不得相互重叠；同一横向选项行可重复引用");
+    }
+  } });
   return { ...result.data, structuredOutputDetected: result.structuredOutputDetected } as StructuredQuestionResult;
 }
 function visionContent(images: string | VisionImage[], task: string): unknown[] {
@@ -361,7 +421,7 @@ export async function structureOcrText(text: string, settings: LLMSettings, apiK
   return structuredQuestion([
     { role: "system", content: "你是 OCR 后的题目结构化器，不是答题器。先用 OCR 行证据确定边界，再输出结构。每个 line_N 是一个视觉阅读行，必须把每个选项对应的行 ID 按顺序写入 optionLineIds，把题干行写入 stemLineIds，把页眉、答案、解析、得分、作答结果、广告或旁题写入 ignoredLineIds；不要凭常识补写不存在的行。正确答案、答案解析、解析、得分和页面结果不能放进 stem、options、context，必须排除并写入 ignoredText。stem、options、context 只能改进分段和清理空白，不能把行里的答案或解析改成题目。选项标签必须来自行首的 A/B/C、数字、圆圈序号或复选框标记；没有可靠标签时返回空缺并要求人工校正。若一行包含多个横向选项，按标签拆分但可重复使用同一 line ID。OCR 文字可能混入结果区，逐段放入 ignoredText。不要解题，只输出 JSON。" },
     { role: "user", content: JSON.stringify({ orderedText, boxes, lines: lines.map(({ id, text: lineText, x, y, width, height, confidence }) => ({ id, text: lineText, x, y, width, height, confidence })), deterministicCandidate: { stem: deterministicCandidate.stem, options: deterministicCandidate.options.map(({ label, text: optionText }) => ({ label, text: optionText })), questionType: deterministicCandidate.questionType } }) }
-  ], settings, apiKey, signal, false, true);
+  ], settings, apiKey, signal, false, true, boxes);
 }
 export async function answerWithLlm(question: ExtractedQuestion, settings: LLMSettings, apiKey: string, signal?: AbortSignal): Promise<DirectAnswerResult> {
   return answerAndReview([
@@ -376,66 +436,60 @@ export async function answerWithRawText(text: string, settings: LLMSettings, api
     { role: "user", content: JSON.stringify({ rawText: text }) }
   ], settings, apiKey, rawAnswerSchema(), undefined, signal);
 }
-/** Keep actual contradictions blocking; unavailable or malformed reviews do
- * not by themselves prove a contradiction. */
+/** Generate → validate → review → feedback. All stages share one retry budget,
+ * so nested format/semantic/consistency failures cannot multiply the limit. */
 async function answerAndReview(messages: Message[], settings: LLMSettings, apiKey: string, schema: object, question?: ExtractedQuestion, signal?: AbortSignal, visionRequest = false): Promise<DirectAnswerResult> {
-  let result = await structuredJson(messages, settings, apiKey, schema, signal, visionRequest);
+  const budget: RetryBudget = { retries: 0 };
+  const asAnswer = (data: Record<string, unknown>, structured?: "supported" | "unsupported") => question
+    ? directAnswerFromIds(question, data.answerOptionIds, data.explanation, data.knowledgePoints, data.uncertainty, settings.model, structured)
+    : directAnswerFromLabels(undefined, data.answerOptionLabels, data.explanation, data.knowledgePoints, data.uncertainty, settings.model, structured);
+  const answerValidation: OutputValidation = { budget, validate: data => { asAnswer(data); } };
+  let result = await structuredJson(messages, settings, apiKey, schema, signal, visionRequest, modelRequestTimeoutMs(settings), answerValidation);
   let conflictFound = false;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    // Carry format negotiation into review/reconsideration in the same task.
+  let reconsidered = false;
+  while (true) {
+    if (signal?.aborted) throw new LlmError("模型请求已取消。");
     if (settings.structuredOutput === "auto" && result.structuredOutputDetected === "unsupported") settings = { ...settings, structuredOutput: "unsupported" };
-    const data = result.data;
-    const answer = question
-      ? directAnswerFromIds(question, data.answerOptionIds ?? data.answerOptionLabels, data.explanation, data.knowledgePoints, data.uncertainty, settings.model, result.structuredOutputDetected)
-      : directAnswerFromLabels(undefined, data.answerOptionLabels, data.explanation, data.knowledgePoints, data.uncertainty, settings.model, result.structuredOutputDetected);
-    const unverified = (reason: string): DirectAnswerResult => {
-      if (conflictFound) throw new AnswerConsistencyError(`需复核：已发现答案与解析存在冲突，后续复核未完成。${reason}`);
-      return { ...answer, consistency: "unverified", reviewWarning: `${reason}此答案仅供参考。` };
-    };
+    const answer = asAnswer(result.data, result.structuredOutputDetected);
     let review: Awaited<ReturnType<typeof structuredJson>>;
     try {
       review = await structuredJson([
         { role: "system", content: ANSWER_REVIEW_SYSTEM_PROMPT },
         ...messages.slice(1),
         { role: "user", content: JSON.stringify({ candidateAnswer: { answerOptionLabels: answer.answerLabels, explanation: answer.explanation } }) }
-      ], settings, apiKey, answerReviewSchema(), signal, visionRequest, modelReviewTimeoutMs(settings));
+      ], settings, apiKey, answerReviewSchema(), signal, visionRequest, modelReviewTimeoutMs(settings), {
+        budget,
+        validate: data => { directAnswerFromLabels(question, data.answerOptionLabels, answer.explanation, [], answer.uncertainty, settings.model); },
+        onInvalid: data => { if (data?.verdict === "inconsistent") conflictFound = true; }
+      });
     } catch (error) {
       if (signal?.aborted) throw new LlmError("模型请求已取消。");
-      if (error instanceof LlmOutputError) return unverified(`复核输出格式未通过校验：${error.message}`);
-      if (!conflictFound && error instanceof LlmError && error.retryable) return unverified("复核暂未完成（超时或服务不可用），");
+      if (!conflictFound && error instanceof LlmError && error.retryable) return { ...answer, consistency: "unverified", reviewWarning: "复核暂未完成（超时或服务不可用），此答案仅供参考。" };
       if (!conflictFound) throw error;
       throw new AnswerConsistencyError(`需复核：已发现答案与解析存在冲突，后续复核未完成。${error instanceof LlmError ? error.message : ""}`);
     }
     if (signal?.aborted) throw new LlmError("模型请求已取消。");
-    const verdict = typeof review.data.verdict === "string" ? review.data.verdict.trim().toLowerCase() : "";
-    const reviewLabels = optionReferences(review.data.answerOptionLabels);
-    if (verdict === "inconsistent") conflictFound = true;
-    if (!["consistent", "inconsistent", "uncertain"].includes(verdict) || typeof review.data.reason !== "string" || !review.data.reason.trim() || !reviewLabels.length) {
-      return unverified("复核结果缺少有效的结论、选项或说明，未完成复核。");
-    }
-    let reviewed: DirectAnswerResult;
-    try {
-      reviewed = directAnswerFromLabels(question, reviewLabels, answer.explanation, [], answer.uncertainty, settings.model);
-    } catch {
-      return unverified("复核结果中的选项与题目无法对应，未完成复核。");
-    }
-    const sameSelection = reviewed.answerLabels.length === answer.answerLabels.length && reviewed.answerLabels.every((label) => answer.answerLabels.some((candidate) => normalizeOptionReference(candidate) === normalizeOptionReference(label)));
-    if (verdict === "consistent" && sameSelection) return { ...answer, consistency: attempt ? "reconsidered" : "checked", structuredOutputDetected: review.structuredOutputDetected };
-    if (verdict === "uncertain") return unverified(`复核尚不能确认：${review.data.reason}。`);
-    conflictFound = true;
-    if (attempt === 1) throw new AnswerConsistencyError(`需复核：重新作答后仍存在答案或解析冲突。${review.data.reason}`);
+    const reviewed = directAnswerFromLabels(question, review.data.answerOptionLabels, answer.explanation, [], answer.uncertainty, settings.model);
+    const sameSelection = reviewed.answerLabels.length === answer.answerLabels.length && reviewed.answerLabels.every(label => answer.answerLabels.some(candidate => normalizeOptionReference(candidate) === normalizeOptionReference(label)));
+    if (review.data.verdict === "consistent" && sameSelection) return { ...answer, consistency: reconsidered ? "reconsidered" : "checked", structuredOutputDetected: review.structuredOutputDetected };
+    if (review.data.verdict === "inconsistent" || (review.data.verdict === "consistent" && !sameSelection)) conflictFound = true;
+    const errors = [`复核结论 ${review.data.verdict}：${review.data.reason}`, ...(!sameSelection ? [`原答案 ${answer.answerLabels.join("、")} 与复核选项 ${reviewed.answerLabels.join("、")} 不同，请重新核对题目问法和选项`] : [])];
+    if (budget.retries >= MAX_VALIDATION_RETRIES) throw new AnswerConsistencyError(`需复核：答案未通过一致性校验（已重试 ${budget.retries} 次）。${errors.join("；")}`);
+    nextValidationRetry(budget, errors);
+    reconsidered = true;
+    if (settings.structuredOutput === "auto" && review.structuredOutputDetected === "unsupported") settings = { ...settings, structuredOutput: "unsupported" };
     try {
       result = await structuredJson([
         ...messages,
         { role: "assistant", content: JSON.stringify(result.data) },
-        { role: "user", content: JSON.stringify({ task: RECONSIDER_ANSWER_PROMPT, reviewFeedback: review.data }) }
-      ], settings, apiKey, schema, signal, visionRequest);
+        { role: "user", content: JSON.stringify({ task: RECONSIDER_ANSWER_PROMPT, validationErrors: errors, reviewFeedback: review.data, retry: budget.retries, maxRetries: MAX_VALIDATION_RETRIES }) }
+      ], settings, apiKey, schema, signal, visionRequest, modelRequestTimeoutMs(settings), answerValidation);
     } catch (error) {
       if (signal?.aborted) throw new LlmError("模型请求已取消。");
+      if (!conflictFound) throw error;
       throw new AnswerConsistencyError(`需复核：已发现冲突，重新作答未完成。${error instanceof LlmError ? error.message : ""}`);
     }
   }
-  throw new AnswerConsistencyError();
 }
 export function directAnswerFromLabels(question: ExtractedQuestion | undefined, rawLabels: unknown, rawExplanation: unknown, rawKnowledgePoints: unknown, rawUncertainty: unknown, model: string, structuredOutputDetected?: "supported" | "unsupported"): DirectAnswerResult {
   const labels = optionReferences(rawLabels);

@@ -1,5 +1,5 @@
 import { askJev } from "../core/typesafe";
-import { AnswerConsistencyError, LlmError, LlmTimeoutError, answerWithLlm, answerWithRawText, answerWithVision, directAnswerFromLabels, explainAnswer, recognizeWithVision, streamExplanation, structureOcrText } from "../core/llm";
+import { AnswerConsistencyError, LlmError, LlmOutputError, LlmTimeoutError, answerWithLlm, answerWithRawText, answerWithVision, directAnswerFromLabels, explainAnswer, recognizeWithVision, streamExplanation, structureOcrText } from "../core/llm";
 import { hasQuestionTextConflict, parseQuestionText, requiresRecognitionFallback, sanitizeDomQuestion, validateQuestion } from "../core/question";
 import { hasOcrBoundaryEvidence, hasStructuredQuestionFields, normalizeParsed } from "../core/recognition";
 import { getSecrets, getSettings, getVisionUploadOrigins, setSecrets, setVisionUploadOrigin, websiteOrigin } from "../shared/storage";
@@ -484,7 +484,7 @@ async function recognizeFallback(base: ExtractedQuestion, screenshot: string, de
       return { question: base, directAnswer, detailToken, diagnostic: "视觉模型已直接判断答案；点击详情后再识别题干和候选项。" };
     } catch (error) {
       if (signal.aborted) throw error;
-      if (error instanceof AnswerConsistencyError || error instanceof LlmTimeoutError) throw error;
+      if (error instanceof AnswerConsistencyError || error instanceof LlmOutputError || error instanceof LlmTimeoutError) throw error;
       if ((error as Error & { unsupportedVision?: boolean }).unsupportedVision) {
         await cacheCapabilities(settings.llm, secrets, "unsupported");
         visionFallbackWarning = "VISION_MODEL_UNSUPPORTED";
@@ -523,6 +523,7 @@ async function recognizeFallback(base: ExtractedQuestion, screenshot: string, de
       if (!hasStructuredQuestionFields(structured, true) || !hasOcrBoundaryEvidence(structured, ocr.boxes ?? [])) parsed.warnings.push("STRUCTURE_REVIEW_REQUIRED");
     } catch (error) {
       if (signal.aborted) throw error;
+      if (error instanceof LlmOutputError) throw error;
       parsed.warnings.push("STRUCTURE_REVIEW_REQUIRED");
     }
   } else parsed.warnings.push("STRUCTURE_REVIEW_REQUIRED");

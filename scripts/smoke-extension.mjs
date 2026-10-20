@@ -110,6 +110,11 @@ try {
         void workerSession.send("Fetch.fulfillRequest", { requestId: event.requestId, responseCode: 200, responseHeaders: [{ name: "content-type", value: "application/json" }], body: Buffer.from(JSON.stringify({ choices: [{ message: { content: JSON.stringify(direct) } }] })).toString("base64") });
         return;
       }
+      if (payload.messages[0]?.content?.includes("视觉题目答题器")) {
+        const direct = { answerOptionLabels: ["B"], explanation: "4 是偶数。", knowledgePoints: ["偶数"], uncertainty: "题干信息充分。" };
+        void workerSession.send("Fetch.fulfillRequest", { requestId: event.requestId, responseCode: 200, responseHeaders: [{ name: "content-type", value: "application/json" }], body: Buffer.from(JSON.stringify({ choices: [{ message: { content: JSON.stringify(direct) } }] })).toString("base64") });
+        return;
+      }
       let ocrLineIds = ["line_1", "line_2", "line_3"];
       if (!isVisionRequest && event.request.postData?.includes('"orderedText"')) {
         try {
@@ -121,7 +126,6 @@ try {
         } catch { /* keep deterministic smoke IDs when a provider reshapes the request */ }
       }
       const structured = { questionType: "single", stem: "Which number is even?", context: "", visualDependency: forceVisionMissingContext && isVisionRequest, visualDependencyReason: "", ...(forceStructuredMissingIgnored ? {} : { ignoredText: "Correct answer: B\nExplanation: even numbers are divisible by two", stemLineIds: [ocrLineIds[0]], optionLineIds: [ocrLineIds[1], ocrLineIds[2]], ignoredLineIds: [] }), options: [{ label: "A", text: "3" }, { label: "B", text: "4 Correct answer: B" }] };
-      if (isVisionRequest) Object.assign(structured, { answerOptionLabels: ["B"], explanation: "4 是偶数。", knowledgePoints: ["偶数可被 2 整除"], uncertainty: "题干信息充分。" });
       void workerSession.send("Fetch.fulfillRequest", { requestId: event.requestId, responseCode: 200, responseHeaders: [{ name: "content-type", value: "application/json" }], body: Buffer.from(JSON.stringify({ choices: [{ message: { content: JSON.stringify(structured) } }] })).toString("base64") });
     }
   });
@@ -359,14 +363,14 @@ try {
   const visionDetails = await page.evaluate(async (detailToken) => chrome.runtime.sendMessage({ type: "LOAD_DETAILS", requestId: crypto.randomUUID(), detailToken }), visionSuccess.detailToken);
   if (!visionDetails?.ok || visionDetails.question?.stem !== "Which number is even?" || visionDetails.directAnswer?.answerLabels?.join(",") !== "B") throw new Error(`Vision details did not lazily return the separated question: ${JSON.stringify(visionDetails)}`);
   forceStructuredMissingIgnored = true;
-  const requestsBeforeMissingLedger = jevRequests;
+  const requestsBeforeMissingLedger = jevRequests, llmBeforeMissingLedger = llmRequests;
   const missingLedger = await page.evaluate(async () => {
     const canvas = document.createElement("canvas"); canvas.width = 900; canvas.height = 340;
     const context = canvas.getContext("2d"); context.fillStyle = "white"; context.fillRect(0, 0, canvas.width, canvas.height); context.fillStyle = "black"; context.font = "42px Arial";
     ["Which number is even?", "A. 3", "B. 4"].forEach((line, index) => context.fillText(line, 40, 75 + index * 90));
     return chrome.runtime.sendMessage({ type: "ANALYZE", requestId: crypto.randomUUID(), question: { source: "dom", questionType: "unknown", stem: "", options: [], sourceRect: { x: 0, y: 0, width: canvas.width, height: canvas.height }, recognitionConfidence: 0.2, warnings: ["INCOMPLETE_OPTIONS"] }, screenshot: canvas.toDataURL("image/png"), devicePixelRatio: 1, visionConsent: "deny", captureAuthorized: true });
   });
-  if (missingLedger?.ok || missingLedger?.code !== "STRUCTURE_REVIEW_REQUIRED") throw new Error(`Missing OCR exclusion ledger bypassed structure review: ${JSON.stringify(missingLedger)}`);
+  if (missingLedger?.ok || missingLedger?.code !== "MODEL_REQUEST_FAILED" || !missingLedger.message.includes("已重试 3 次") || llmRequests !== llmBeforeMissingLedger + 4) throw new Error(`Missing OCR exclusion ledger bypassed structure review: ${JSON.stringify(missingLedger)}`);
   if (jevRequests !== requestsBeforeMissingLedger) throw new Error("Missing OCR exclusion ledger reached JEV");
   forceStructuredMissingIgnored = false;
   forceVisionMissingContext = true;
