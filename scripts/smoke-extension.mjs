@@ -1,3 +1,4 @@
+import { isAnswerReview, consistentAnswerReview } from "./answer-review-mock.mjs";
 import puppeteer from "puppeteer-core";
 import { access, cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -27,11 +28,9 @@ await cp(extensionPath, smokeExtensionPath, { recursive: true });
 const smokeChromeArgs = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-crash-reporter"];
 const smokeManifestPath = join(smokeExtensionPath, "manifest.json");
 const smokeManifest = JSON.parse(await readFile(smokeManifestPath, "utf8"));
-// Promote the optional HTTP/HTTPS page origins in this isolated test copy to
-// granted host permissions. This exercises the same per-site access path as
-// whole-page scanning without broadening the test copy to <all_urls> or relying
-// on browser UI gestures, which Puppeteer cannot faithfully grant.
-smokeManifest.host_permissions = [...new Set([...(smokeManifest.host_permissions ?? []), ...(smokeManifest.optional_host_permissions ?? [])])];
+// Grant native screenshot permission only in this isolated test copy.
+// Production uses the browser command activeTab gesture, which CDP cannot grant.
+smokeManifest.host_permissions = [...new Set([...(smokeManifest.host_permissions ?? []), ...(smokeManifest.optional_host_permissions ?? []), "<all_urls>"])];
 await writeFile(smokeManifestPath, `${JSON.stringify(smokeManifest, null, 2)}\n`);
 let browser, server, frameServer;
 try {
@@ -49,6 +48,7 @@ try {
   }
   const extensionId = new URL(target.url()).host;
   const workerSession = await target.createCDPSession(); let jevRequests = 0, llmRequests = 0, visionRequests = 0, directAnswerRequests = 0, rawAnswerRequests = 0, forceVisionUnsupported = false, forceVisionMissingContext = false, forceStructuredMissingIgnored = false, multipleJevTargetsExplicit = false; const jevQuestionStems = [], jevRequestBodies = [];
+  let plainConnectionProbe = false;
   await workerSession.send("Fetch.enable", { patterns: [{ urlPattern: "https://api.typesafe.ai/*", requestStage: "Request" }, { urlPattern: "https://api.openai.com/*", requestStage: "Request" }] });
   workerSession.on("Fetch.requestPaused", (event) => {
     if (event.request.url.startsWith("https://api.typesafe.ai/") && event.request.url.endsWith("/v1/systemone")) {
@@ -75,11 +75,21 @@ try {
       return;
     }
     if (event.request.url.startsWith("https://api.openai.com/") || event.request.url.startsWith("https://api.typesafe.ai/")) {
+      const payload = JSON.parse(event.request.postData);
+      if (isAnswerReview(payload)) {
+        void workerSession.send("Fetch.fulfillRequest", { requestId: event.requestId, responseCode: 200, responseHeaders: [{ name: "content-type", value: "application/json" }], body: Buffer.from(JSON.stringify({ choices: [{ message: { content: JSON.stringify(consistentAnswerReview(payload)) } }] })).toString("base64") });
+        return;
+      }
       llmRequests++;
       const isVisionRequest = event.request.postData?.includes("image_url") === true;
       if (isVisionRequest) visionRequests++;
       if (forceVisionUnsupported && isVisionRequest) {
         void workerSession.send("Fetch.fulfillRequest", { requestId: event.requestId, responseCode: 400, responseHeaders: [{ name: "content-type", value: "text/plain" }], body: Buffer.from("image_url is not supported").toString("base64") });
+        return;
+      }
+      if (payload.messages[0]?.content?.includes("这是连接测试")) {
+        const content = plainConnectionProbe ? "4" : JSON.stringify({ answer: "4" });
+        void workerSession.send("Fetch.fulfillRequest", { requestId: event.requestId, responseCode: 200, responseHeaders: [{ name: "content-type", value: "application/json" }], body: Buffer.from(JSON.stringify({ choices: [{ message: { content } }] })).toString("base64") });
         return;
       }
       if (event.request.postData?.includes('"stream":true')) {
@@ -130,6 +140,32 @@ try {
       chrome.storage.local.set({ savedSecrets: value })
     ]);
   }, secrets);
+  await setSmokeSecrets({ llmApiKey: "smoke-llm" });
+  await page.evaluate(() => chrome.storage.local.set({ settings: { jev: { endpoint: "not configured", model: "" }, llm: { baseUrl: "https://api.typesafe.ai/v1", model: "smoke-model", vision: "unsupported", structuredOutput: "auto" } } }));
+  await page.reload({ waitUntil: "networkidle0" });
+  const jevBeforeProbe = jevRequests;
+  await page.click('[data-action="test-connections"]');
+  await page.waitForFunction(() => document.querySelector(".message")?.textContent.includes("普通模型：连接正常"));
+  const modelOnlyReport = await page.$eval(".message", node => node.textContent);
+  if (!modelOnlyReport.includes("JEV：未配置，已跳过") || modelOnlyReport.includes("检测失败") || jevRequests !== jevBeforeProbe) throw new Error(`Ordinary-model-only detection failed: ${modelOnlyReport}`);
+  if (await page.$eval('[data-action="test-connections"]', button => button.disabled)) throw new Error("Detection button stayed disabled after completion");
+  plainConnectionProbe = true;
+  await page.click('[data-action="test-connections"]');
+  await page.waitForFunction(() => document.querySelector(".message")?.textContent.includes("本次格式未通过检测"));
+  if (!(await page.$eval(".message", node => node.textContent)).includes("普通模型：连接正常")) throw new Error("Plain-text response was misreported as connection failure");
+  plainConnectionProbe = false;
+  forceVisionUnsupported = true;
+  await page.evaluate(async () => {
+    const { settings } = await chrome.storage.local.get("settings");
+    await chrome.storage.local.set({ settings: { ...settings, llm: { ...settings.llm, vision: "auto" } } });
+  });
+  await page.reload({ waitUntil: "networkidle0" });
+  await page.click('[data-action="test-connections"]');
+  await page.waitForFunction(() => document.querySelector(".message")?.textContent.includes("模型不支持，使用本地 OCR"));
+  const textOnlyReport = await page.$eval(".message", node => node.textContent);
+  if (textOnlyReport.includes("检测失败") || !textOnlyReport.includes("普通模型：连接正常") || jevRequests !== jevBeforeProbe) throw new Error(`Image capability failure hid text connectivity: ${textOnlyReport}`);
+  forceVisionUnsupported = false;
+  console.log("Connection smoke: real settings button, ordinary model only, empty/invalid JEV config skipped with no JEV request, plain text accepted, unsupported images isolated, button recovers");
   await setSmokeSecrets({ typeSafeApiKey: "smoke-only", llmApiKey: "smoke-llm" });
   await page.evaluate(() => chrome.storage.local.set({ settings: { llm: { baseUrl: "https://api.typesafe.ai/v1", model: "smoke-model", vision: "unsupported", structuredOutput: "unsupported" }, ocrThreshold: 0.5, useWebGpu: false, confirmVisionUpload: true, disabledHosts: [] } }));
   await page.reload({ waitUntil: "domcontentloaded" });
@@ -163,162 +199,92 @@ try {
   const ocrText = ocr.text.toLowerCase();
   if (!ocrText.includes("even") || !ocrText.includes("3") || !ocrText.includes("4")) throw new Error(`Packaged OCR did not recover the expected test question text: ${JSON.stringify({ text: ocr.text, confidence: ocr.confidence, backend: ocr.backend })}`);
   if (pageAccessGranted) {
-    console.log("Smoke: OCR ready; testing page interaction");
+    console.log("Smoke: OCR ready; testing read-only page interaction");
     frameServer = createServer((_request, response) => {
       response.setHeader("content-type", "text/html; charset=utf-8");
-      response.end(`<!doctype html><html><body><div style="height:7200px"></div><section class="question"><h2>Which question is inside a cross-origin frame?</h2><label><input type="radio">A. No</label><label><input type="radio">B. Yes</label></section><section class="question"><h2>如图，which option matches the diagram?</h2><canvas width="200" height="90"></canvas><label><input type="radio">A. No</label><label><input type="radio">B. Yes</label></section><script>window.__maxYSeen=0;addEventListener('scroll',()=>{window.__maxYSeen=Math.max(window.__maxYSeen,scrollY);parent.postMessage({type:'frame-scroll',y:scrollY},'*')},{passive:true});scrollTo(0,80)</script></body></html>`);
+      response.end(`<!doctype html><html><body><div style="height:7200px"></div><section class="question"><h2>Which question is inside a cross-origin frame?</h2><label><input type="radio">A. No</label><label><input type="radio">B. Yes</label></section><section class="question"><h2>如图，which option matches the diagram?</h2><canvas width="200" height="90"></canvas><label><input type="radio">A. No</label><label><input type="radio">B. Yes</label></section><script>window.__scrollEvents=0;scrollTo(0,80);setTimeout(()=>addEventListener('scroll',()=>window.__scrollEvents++),100)</script></body></html>`);
     });
     await new Promise((resolve) => frameServer.listen(0, "127.0.0.1", resolve));
-    const frameAddress = frameServer.address(); if (!frameAddress || typeof frameAddress === "string") throw new Error("Failed to start cross-origin frame page");
-    server = createServer((_request, response) => {
+    const frameAddress = frameServer.address();
+    server = createServer((request, response) => {
       response.setHeader("content-type", "text/html; charset=utf-8");
-      response.end(`<!doctype html>
-<html><body><main>
-  <section id="question"><h2>2 + 2 等于多少？</h2><label id="choice-a"><input type="radio" name="answer">A. 3</label><label><input type="radio" name="answer">B. 4</label></section>
-  <div style="height:12000px"></div>
-  <section id="far-question"><h2>What is the final question on this long page?</h2><label><input type="radio" name="far-answer">A. Begin</label><label><input type="radio" name="far-answer">B. End</label></section>
-  <div id="nested-list" style="height:240px;overflow-y:auto"><div style="height:2200px"></div><div id="nested-question-host"></div></div>
-  <quiz-question id="shadow-question-host"></quiz-question>
-</main><script>
-window.__maxYSeen=0;
-window.__crossFrameMaxY=0;window.__crossFrameY=-1;
-window.addEventListener('message',event=>{if(event.data?.type==='frame-scroll'){window.__crossFrameY=event.data.y;window.__crossFrameMaxY=Math.max(window.__crossFrameMaxY,event.data.y)}});
-window.addEventListener('scroll',()=>{
-  window.__maxYSeen=Math.max(window.__maxYSeen,window.scrollY);
-  if(window.scrollY>700&&!document.querySelector('#other')&&!window.otherQuestionPending){
-    window.otherQuestionPending=true;
-    setTimeout(()=>{if(document.querySelector('#other'))return;const section=document.createElement('section');section.id='other';section.innerHTML='<h2>Which number is even?</h2><label><input type="radio" name="other-answer">A. 3</label><label><input type="radio" name="other-answer">B. 4</label><canvas width="200" height="90"></canvas>';document.body.append(section)},1500)
-  }
-},{passive:true});
-const nested=document.querySelector('#nested-list');
-nested.addEventListener('scroll',()=>{
-  if(nested.scrollTop>1200&&!window.nestedQuestionPending){
-    window.nestedQuestionPending=true;
-    setTimeout(()=>{if(document.querySelector('#nested-question'))return;const section=document.createElement('section');section.id='nested-question';section.innerHTML='<h2>Which option is at the end of a nested scroll panel?</h2><label><input type="radio" name="nested-answer">A. Start</label><label><input type="radio" name="nested-answer">B. End</label>';document.querySelector('#nested-question-host').append(section)},1500)
-  }
-});
-const shadowHost=document.querySelector('#shadow-question-host');
-const shadow=shadowHost.attachShadow({mode:'open'});
-shadow.innerHTML='<section class="question"><h2>Which question is inside an open shadow root?</h2><label><input type="radio" name="shadow-answer">A. No</label><label><input type="radio" name="shadow-answer">B. Yes</label></section>';
-const embeddedFrame=document.createElement('iframe');
-embeddedFrame.id='embedded-question';embeddedFrame.style.width='300px';embeddedFrame.style.height='180px';
-embeddedFrame.srcdoc='<section class="question"><h2>Which question is inside an embedded frame?</h2><label><input type="radio">A. No</label><label><input type="radio">B. Yes</label></section>';
-const crossOriginFrame=document.createElement('iframe');
-crossOriginFrame.id='cross-origin-question';crossOriginFrame.style.width='300px';crossOriginFrame.style.height='180px';
-crossOriginFrame.src='http://127.0.0.1:${frameAddress.port}/frame.html';
-document.querySelector('main').append(embeddedFrame,crossOriginFrame);
-</script></body></html>`);
+      if (request.url === "/lifecycle") {
+        response.end('<!doctype html><html><body><section class="question"><h2>Which number is even?</h2><canvas width="200" height="90"></canvas><label><input type="radio">A. 3</label><label><input type="radio">B. 4</label></section></body></html>');
+        return;
+      }
+      response.end(`<!doctype html><html><body><main>
+        <section id="question"><h2>2 + 2 等于多少？</h2><label id="choice-a"><input type="radio" name="answer">A. 3</label><label><input type="radio" name="answer">B. 4</label></section>
+        <div style="height:12000px"></div>
+        <section id="far-question"><h2>What is the final question on this long page?</h2><label><input type="radio">A. Begin</label><label><input type="radio">B. End</label></section>
+        <div id="nested-list" style="height:240px;overflow-y:auto"><div style="height:2200px"></div><section class="question"><h2>Which option is at the end of a nested scroll panel?</h2><label><input type="radio">A. Start</label><label><input type="radio">B. End</label></section></div>
+        <quiz-question></quiz-question>
+        <section class="question"><h2>Which number is even?</h2><canvas width="200" height="90"></canvas><label><input type="radio">A. 3</label><label><input type="radio">B. 4</label></section>
+        <iframe id="embedded-question" srcdoc='<section class="question"><h2>Which question is inside an embedded frame?</h2><label><input type="radio">A. No</label><label><input type="radio">B. Yes</label></section>'></iframe>
+        <iframe id="cross-origin-question" src="http://127.0.0.1:${frameAddress.port}/frame.html"></iframe>
+        </main><script>document.querySelector('quiz-question').attachShadow({mode:'open'}).innerHTML='<section class="question"><h2>Which question is inside an open shadow root?</h2><label><input type="radio">A. No</label><label><input type="radio">B. Yes</label></section>'</script></body></html>`);
     });
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-    const address = server.address(); if (!address || typeof address === "string") throw new Error("Failed to start smoke page");
-    const questionPage = await browser.newPage(); await questionPage.goto(`http://127.0.0.1:${address.port}/`, { waitUntil: "networkidle0" });
+    const questionPage = await browser.newPage();
+    await questionPage.goto(`http://127.0.0.1:${server.address().port}/`, { waitUntil: "networkidle0" });
     await page.evaluate(async () => {
       const stored = await chrome.storage.local.get("settings");
-      await chrome.storage.local.set({ settings: { ...(stored.settings ?? {}), disabledHosts: ["127.0.0.1"] } });
+      await chrome.storage.local.set({ settings: { ...stored.settings, llm: { ...stored.settings.llm, vision: "auto" }, disabledHosts: ["127.0.0.1"] } });
     });
     await questionPage.reload({ waitUntil: "networkidle0" });
-    const requestsBeforeDisabledSite = jevRequests;
-    await questionPage.$eval("#choice-a", (element) => element.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true, altKey: true })));
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    if (await questionPage.$('[data-jev-swot-root="true"]')) throw new Error("Disabled site still displayed an analysis overlay");
-    if (jevRequests !== requestsBeforeDisabledSite) throw new Error("Disabled site still sent a JEV request");
+    await questionPage.$eval("#choice-a", (element) => element.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, altKey: true })));
+    if (await questionPage.$('[data-jev-swot-root]')) throw new Error("Disabled site displayed a results panel");
     await page.evaluate(async () => {
       const stored = await chrome.storage.local.get("settings");
-      await chrome.storage.local.set({ settings: { ...(stored.settings ?? {}), llm: { ...(stored.settings?.llm ?? {}), vision: "auto" }, disabledHosts: [] } });
+      await chrome.storage.local.set({ settings: { ...stored.settings, disabledHosts: [] } });
     });
-    const visionRequestsBeforeBatch = visionRequests;
     await questionPage.reload({ waitUntil: "networkidle0" });
+    // Paint the offscreen frame once before measuring extension activity.
+    // Chrome may otherwise deliver its initial scroll event only when the
+    // later capture activates the tab, long after a fixed delay has elapsed.
+    await questionPage.bringToFront();
+    await questionPage.$eval("#cross-origin-question", element => element.scrollIntoView());
+    const scanFrame = questionPage.frames().find(frame => frame.url().includes(`${frameAddress.port}/frame.html`));
+    await scanFrame.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     await questionPage.evaluate(() => {
-      const nested = document.querySelector("#nested-list");
-      nested.__maxScrollTopSeen = 0;
-      nested.addEventListener("scroll", () => { nested.__maxScrollTopSeen = Math.max(nested.__maxScrollTopSeen, nested.scrollTop); }, { passive: true });
-      window.scrollTo(0, 100);
-      nested.scrollTop = 160;
+      scrollTo(0,100);document.querySelector('#nested-list').scrollTop=160;
+      window.__bodyBefore=document.body.innerHTML;window.__scrollEvents=0;
+      setTimeout(()=>{addEventListener('scroll',()=>window.__scrollEvents++,true)},100);
     });
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    const stemsBeforeBatch = jevQuestionStems.length;
-    const requestsBeforeBatch = jevRequests;
-    await questionPage.$eval("#choice-a", (element) => element.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true, altKey: true })));
-    await questionPage.waitForSelector('[data-jev-swot-root="page-results"]', { timeout: 5_000 });
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    if (jevRequests !== requestsBeforeBatch) throw new Error("Whole-page question text was sent before the user confirmed the batch");
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    // Start counting at the scan boundary, after fixture scrolling settled.
+    await scanFrame.evaluate(async () => {
+      await new Promise(resolve => setTimeout(resolve, 150));
+      window.__scrollEvents = 0;
+    });
+    const requestsBefore = jevRequests, stemsBefore = jevQuestionStems.length, visionBefore = visionRequests;
+    const tabsBefore = (await browser.pages()).length;
+    await questionPage.$eval("#choice-a", (element) => element.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, altKey: true })));
+    await questionPage.waitForSelector('[data-jev-swot-root]');
     const pageSession = await questionPage.createCDPSession();
-    await pageSession.send("Accessibility.enable");
-    const { nodes } = await pageSession.send("Accessibility.getFullAXTree");
-    const startButton = nodes.find((node) => node.role?.value === "button" && node.name?.value === "开始整页分析");
-    if (!startButton?.backendDOMNodeId) throw new Error("Whole-page confirmation button is missing from the accessibility tree");
-    const confirmationText = nodes.map((node) => node.name?.value).filter(Boolean).join(" ");
-    if (!confirmationText.includes("视觉题截图") || !confirmationText.includes("浏览器快捷键") || !confirmationText.includes("单独重试该题")) throw new Error(`Whole-page confirmation did not disclose the visual-screenshot permission/retry requirement: ${confirmationText.slice(-800)}`);
-    const { object } = await pageSession.send("DOM.resolveNode", { backendNodeId: startButton.backendDOMNodeId });
-    await pageSession.send("Runtime.callFunctionOn", { objectId: object.objectId, functionDeclaration: "function(){this.click();document.querySelector('#choice-a').dispatchEvent(new MouseEvent('dblclick',{bubbles:true,cancelable:true,altKey:true}));}", returnByValue: true });
-    await new Promise((resolve) => setTimeout(resolve, 300));
-    if (jevRequests !== requestsBeforeBatch) throw new Error("A superseded whole-page scan sent questions after a rapid Alt+doubleclick restart");
-    const { nodes: restartedNodes } = await pageSession.send("Accessibility.getFullAXTree");
-    const restartedStartButton = restartedNodes.find((node) => node.role?.value === "button" && node.name?.value === "开始整页分析");
-    if (!restartedStartButton?.backendDOMNodeId) throw new Error("Rapidly restarted whole-page scan did not show a fresh confirmation step");
-    const { object: restartedObject } = await pageSession.send("DOM.resolveNode", { backendNodeId: restartedStartButton.backendDOMNodeId });
-    await pageSession.send("Runtime.callFunctionOn", { objectId: restartedObject.objectId, functionDeclaration: "function(){this.click();}", returnByValue: true });
-    await new Promise((resolve, reject) => { const deadline = Date.now() + 60_000; const poll = async () => {
-      const { nodes: currentNodes } = await pageSession.send("Accessibility.getFullAXTree");
-      const visibleText = currentNodes.map((node) => node.name?.value).filter(Boolean).join(" ");
-      const retryButton = currentNodes.find((node) => node.role?.value === "button" && node.name?.value === "重新尝试这道题");
-      if (jevRequests >= requestsBeforeBatch + 6 && visionRequests === visionRequestsBeforeBatch && visibleText.includes("已处理 8 / 8 题") && visibleText.includes("第 1 题") && visibleText.includes("第 8 题") && visibleText.includes("What is the final question on this long page?") && visibleText.includes("Which option is at the end of a nested scroll panel?") && visibleText.includes("Which question is inside an open shadow root?") && visibleText.includes("Which question is inside an embedded frame?") && visibleText.includes("Which question is inside a cross-origin frame?") && visibleText.includes("为避免截取错位内容") && visibleText.includes("浏览器截图还需要当前页的临时扩展权限") && retryButton?.backendDOMNodeId) { resolve(); return; }
-      if (Date.now() > deadline) { reject(new Error(`Expected eight independent page results and a recoverable screenshot-permission error before activeTab is granted; JEV=${jevRequests - requestsBeforeBatch}, vision=${visionRequests - visionRequestsBeforeBatch}, overlay=${visibleText.slice(-1200)}`)); return; }
-      setTimeout(() => { void poll(); }, 50);
-    }; void poll(); });
-    if (visionRequests !== visionRequestsBeforeBatch) throw new Error("Alt+doubleclick unexpectedly captured a visual question without a browser-level activeTab gesture");
-    // Headless page input cannot stand in for a real browser-toolbar invocation
-    // of the activeTab-granting command. Keep the per-question retry visible;
-    // the exact browser UI grant/retry remains a manual release check.
-    await new Promise((resolve, reject) => { const deadline = Date.now() + 10_000; const poll = async () => { if (Math.abs(await questionPage.evaluate(() => window.scrollY) - 100) < 2) resolve(); else if (Date.now() > deadline) reject(new Error("Whole-page scan did not restore the original scroll position")); else setTimeout(poll, 50); }; void poll(); });
-    if (Math.abs(await questionPage.$eval("#nested-list", (element) => element.scrollTop) - 160) > 2) throw new Error("Whole-page scan did not restore the original nested scroll position");
-    const batchStems = jevQuestionStems.slice(stemsBeforeBatch);
-    if (!batchStems.includes("2 + 2 等于多少？") || !batchStems.includes("What is the final question on this long page?") || !batchStems.includes("Which option is at the end of a nested scroll panel?") || !batchStems.includes("Which question is inside an open shadow root?") || !batchStems.includes("Which question is inside an embedded frame?") || !batchStems.includes("Which question is inside a cross-origin frame?") || batchStems.length !== 6) throw new Error(`Whole-page scan did not send all six safe DOM questions independently through JEV: ${JSON.stringify(batchStems)}`);
-    const pageExtent = await questionPage.evaluate(() => ({ maxYSeen: window.__maxYSeen, pageEnd: document.documentElement.scrollHeight - window.innerHeight }));
-    if (pageExtent.maxYSeen < pageExtent.pageEnd - 4) throw new Error(`Whole-page scan did not reach the document end: ${JSON.stringify(pageExtent)}`);
-    const nestedExtent = await questionPage.$eval("#nested-list", (element) => ({ maxScrollTopSeen: element.__maxScrollTopSeen, scrollEnd: element.scrollHeight - element.clientHeight }));
-    if (nestedExtent.maxScrollTopSeen < nestedExtent.scrollEnd - 4) throw new Error(`Whole-page scan did not reach the nested scroll end: ${JSON.stringify(nestedExtent)}`);
-    const frameExtent = await questionPage.evaluate(() => ({ maxYSeen: window.__crossFrameMaxY, currentY: window.__crossFrameY }));
-    if (frameExtent.maxYSeen < 6_000 || Math.abs(frameExtent.currentY - 80) > 2) throw new Error(`Cross-origin frame was not fully scanned and restored to its original scroll offset: ${JSON.stringify(frameExtent)}`);
 
-    // Re-run and cancel while the long cross-origin frame itself is scrolling.
-    // The new confirmation panel must wait for the old frame to restore before
-    // a replacement scan can begin.
-    await questionPage.evaluate(() => { window.__crossFrameMaxY = 0; window.__crossFrameY = -1; });
-    await questionPage.$eval("#choice-a", (element) => element.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true, altKey: true })));
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    const { nodes: secondNodes } = await pageSession.send("Accessibility.getFullAXTree");
-    const secondStart = secondNodes.find((node) => node.role?.value === "button" && node.name?.value === "开始整页分析");
-    if (!secondStart?.backendDOMNodeId) throw new Error("A fresh confirmation panel was not shown for frame cancellation coverage");
-    const { object: secondStartObject } = await pageSession.send("DOM.resolveNode", { backendNodeId: secondStart.backendDOMNodeId });
-    await pageSession.send("Runtime.callFunctionOn", { objectId: secondStartObject.objectId, functionDeclaration: "function(){this.click();}", returnByValue: true });
-    await questionPage.waitForFunction(() => window.__crossFrameY > 500 && window.__crossFrameY < 5_000, { timeout: 30_000 });
-    const requestsBeforeFrameCancel = jevRequests;
-    await questionPage.$eval("#choice-a", (element) => element.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, cancelable: true, altKey: true })));
-    await new Promise((resolve, reject) => { const deadline = Date.now() + 10_000; const poll = async () => {
-      const state = await questionPage.evaluate(() => ({ frameY: window.__crossFrameY, pageY: window.scrollY }));
-      if (Math.abs(state.frameY - 80) <= 2 && Math.abs(state.pageY - 100) <= 2) { resolve(); return; }
-      if (Date.now() > deadline) { reject(new Error(`Cancelled frame scan did not restore scroll positions: ${JSON.stringify(state)}`)); return; }
-      setTimeout(() => { void poll(); }, 50);
-    }; void poll(); });
-    await new Promise((resolve) => setTimeout(resolve, 500));
-    if (jevRequests !== requestsBeforeFrameCancel) throw new Error("A cancelled frame scan sent further question requests after replacement");
-    if (!await questionPage.$('[data-jev-swot-root="page-results"]')) throw new Error("Cancelling an embedded-frame scan did not leave the replacement confirmation panel visible");
-    await questionPage.keyboard.down("Control");
-    await questionPage.keyboard.down("Shift");
-    await questionPage.keyboard.press("Y");
-    await questionPage.keyboard.up("Shift");
-    await questionPage.keyboard.up("Control");
-    if (!await questionPage.$('[data-jev-swot-root="page-results"]') || await questionPage.$('[data-jev-swot-root="selection"]')) throw new Error("A selection shortcut closed the whole-page results panel instead of preserving the per-question results");
+    const deadline = Date.now()+60_000;
+    while (true) {
+      const { nodes: current } = await pageSession.send("Accessibility.getFullAXTree");
+      const text = current.map((node) => node.name?.value).join(" ");
+      if (text.includes("允许本次上传")) break;
+      if (Date.now() > deadline) throw new Error(`Current-view screenshot did not reach vision consent: ${text}`);
+      await new Promise((resolve) => setTimeout(resolve,50));
+    }
+    if (await questionPage.$('[data-jev-swot-root="page-results"]')) throw new Error("Legacy batch confirmation still appeared");
+    const state = await questionPage.evaluate(() => ({ scrollY, nestedY:document.querySelector('#nested-list').scrollTop, events:window.__scrollEvents, bodyUnchanged:window.__bodyBefore===document.body.innerHTML, checked:!!document.querySelector('input:checked') }));
+    if (state.scrollY!==100 || state.nestedY!==160 || !state.bodyUnchanged || state.checked) throw new Error(`Read-only scan modified the original page: ${JSON.stringify(state)}`);
+    if ((await browser.pages()).length !== tabsBefore) throw new Error("Read-only scan opened another tab");
+    const crossFrame = questionPage.frames().find((frame) => frame.url().includes(`${frameAddress.port}/frame.html`));
+    const frameState = await crossFrame.evaluate(() => ({y:scrollY,events:window.__scrollEvents}));
+    if (frameState.y !== 80 || frameState.events !== 0) throw new Error(`Read-only frame scan scrolled: ${JSON.stringify(frameState)}`);
+    if (jevRequests !== requestsBefore || jevQuestionStems.slice(stemsBefore).length !== 0 || visionRequests !== visionBefore) throw new Error("Current view was uploaded or hidden DOM questions were sent before consent");
     await pageSession.detach();
     await page.evaluate(async () => {
       const stored = await chrome.storage.local.get("settings");
-      await chrome.storage.local.set({ settings: { ...(stored.settings ?? {}), llm: { ...(stored.settings?.llm ?? {}), vision: "unsupported" } } });
+      await chrome.storage.local.set({settings:{...stored.settings,llm:{...stored.settings.llm,vision:"unsupported"}}});
     });
-    // Subsequent assertions cover isolated model-routing scenarios.
     visionRequests = 0;
-    const answerChanged = await questionPage.$eval('input[type="radio"]', (input) => input.checked);
-    if (answerChanged) throw new Error("Extension modified the page answer during smoke test");
+    console.log("Smoke: foreground scrolling capture without start confirmation, reading position restored, no DOM changes/new tabs, upload consent preserved");
   }
   const directAnswer = await page.evaluate(async () => {
     await Promise.all([chrome.storage.session.set({ secrets: { llmApiKey: "smoke-llm" } }), chrome.storage.local.set({ savedSecrets: { llmApiKey: "smoke-llm" } })]);
@@ -455,6 +421,83 @@ document.querySelector('main').append(embeddedFrame,crossOriginFrame);
   await restartedPage.evaluate(() => chrome.runtime.sendMessage({ type: "CLEAR_API_KEYS" }));
   const remainingLocal = await restartedPage.evaluate(() => chrome.storage.local.get("savedSecrets"));
   if (Object.keys(remainingLocal.savedSecrets ?? {}).length !== 0) throw new Error(`Persisted secrets were not cleared: ${Object.keys(remainingLocal.savedSecrets ?? {}).join(", ")}`);
+  if (pageAccessGranted && server) {
+    const lifecyclePage = await browser.newPage();
+    const errors = [];
+    lifecyclePage.on("pageerror", (error) => errors.push(error.message));
+    await lifecyclePage.goto(`http://127.0.0.1:${server.address().port}/lifecycle`, { waitUntil: "networkidle0" });
+    const session = await lifecyclePage.createCDPSession();
+    const clickNamed = async (name) => {
+      const { nodes } = await session.send("Accessibility.getFullAXTree");
+      const node = nodes.find((node) => node.role?.value === "button" && node.name?.value === name);
+      if (!node?.backendDOMNodeId) throw new Error(`Lifecycle button missing: ${name}`);
+      const { object } = await session.send("DOM.resolveNode", { backendNodeId: node.backendDOMNodeId });
+      await session.send("Runtime.callFunctionOn", { objectId: object.objectId, functionDeclaration: "function(){this.click()}", returnByValue: true });
+    };
+    await restartedPage.evaluate(async () => {
+      await chrome.storage.local.set({ settings: { llm: { baseUrl: "https://api.openai.com/v1", model: "smoke", vision: "supported", structuredOutput: "supported" }, confirmVisionUpload: true, disabledHosts: [], useWebGpu: false }, savedSecrets: { llmApiKey: "smoke-only" } });
+    });
+    const openPanel = async () => {
+      await lifecyclePage.$eval("section.question", (element) => element.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, altKey: true })));
+      await lifecyclePage.waitForSelector('[data-jev-swot-root]');
+    };
+    const awaitConsent = async () => {
+
+      const deadline = Date.now()+10_000;
+      while (true) {
+        const { nodes } = await session.send("Accessibility.getFullAXTree");
+        if (nodes.some(node => node.name?.value === "允许本次上传")) return;
+        if (Date.now() > deadline) throw new Error("Current-view consent did not appear");
+        await new Promise(resolve => setTimeout(resolve,50));
+      }
+    };
+    await openPanel(); await awaitConsent();
+    await clickNamed("×");
+    if (await lifecyclePage.$('[data-jev-swot-root]')) throw new Error("Screenshot close did not dismiss the overlay");
+    await openPanel(); await awaitConsent();
+    const previousWorkers = new Set(browser.targets().filter(item => item.type() === "service_worker"));
+    await restartedPage.evaluate(() => chrome.runtime.reload()).catch((error) => {
+      if (!/context|target|session|closed|destroyed/i.test(String(error))) throw error;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    await clickNamed("允许本次上传");
+
+    const refreshDeadline = Date.now() + 5000;
+    while (true) {
+      const { nodes: refreshNodes } = await session.send("Accessibility.getFullAXTree");
+      if (refreshNodes.some((node) => String(node.name?.value).includes("请刷新当前网页后再识别"))) break;
+      if (Date.now() > refreshDeadline) throw new Error(`Stale-context retry did not show its refresh prompt: ${refreshNodes.map(node => node.name?.value).join(" ")}`);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    await clickNamed("×");
+    if (await lifecyclePage.$('[data-jev-swot-root]')) throw new Error("Close failed after real extension reload");
+    if (errors.length) throw new Error(`Extension reload left uncaught page errors: ${JSON.stringify(errors)}`);
+    // runtime.reload invalidates the old page context. The CDP unpacked
+    // loader needs explicit reinstall; uninstall also removes Puppeteer's
+    // stale worker target before starting the replacement worker.
+    await browser.uninstallExtension(extensionId);
+    await browser.installExtension(smokeExtensionPath);
+    const reloadedTarget = await browser.waitForTarget(item => item.type() === "service_worker" && !previousWorkers.has(item) && item.url().includes(`chrome-extension://${extensionId}/`), { timeout: 15_000 });
+    const reloadedSession = await reloadedTarget.createCDPSession();
+    const registrationDeadline = Date.now() + 10_000;
+    while (true) {
+      const registration = await reloadedSession.send("Runtime.evaluate", { expression: "chrome.scripting.getRegisteredContentScripts({ids:['jev-swot-content']}).then(scripts=>scripts.length===1)", awaitPromise: true, returnByValue: true }, { timeout: 10_000 });
+      if (registration.result.value === true) break;
+      if (Date.now() > registrationDeadline) throw new Error(`Reloaded worker did not re-register content script: ${JSON.stringify(registration)}`);
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    // Explicit CDP uninstall clears settings, unlike a normal extension
+    // update. Restore the fixture before checking refresh recovery.
+    await reloadedSession.send("Runtime.evaluate", { expression: "chrome.storage.local.set({settings:{llm:{baseUrl:'https://api.openai.com/v1',model:'smoke',vision:'supported',structuredOutput:'supported'},confirmVisionUpload:true,disabledHosts:[],useWebGpu:false},savedSecrets:{llmApiKey:'smoke-only'}})", awaitPromise: true });
+    await reloadedSession.detach();
+    await lifecyclePage.reload({ waitUntil: "networkidle0" });
+    await openPanel();
+    await awaitConsent();
+    await clickNamed("×");
+    if (errors.length || await lifecyclePage.$('[data-jev-swot-root]')) throw new Error("Page refresh did not restore the extension controls");
+    await session.detach();
+    console.log("Smoke: screenshot close/cancel, real extension reload, stale retry refresh prompt, zero uncaught errors, and recovery after page refresh verified");
+  }
   console.log(`Chrome loaded Jev SWOT ${extensionId}; vision→direct answer/details, OCR→JEV or raw-model fallback, and streaming explanation flows are healthy (${Math.round(ocr.confidence * 100)}%, ${ocr.backend}).`);
 } finally {
   await browser?.close();

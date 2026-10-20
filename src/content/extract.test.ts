@@ -1,5 +1,5 @@
-import { beforeEach, describe, expect, it } from "vitest";
-import { extractFromElement, extractPageQuestions, findQuestionContainer } from "./extract";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { collectQuestionVisualParts, extractFromElement, extractPageQuestions, findQuestionContainer } from "./extract";
 
 beforeEach(() => {
   document.body.innerHTML = `<main>
@@ -14,6 +14,80 @@ beforeEach(() => {
 });
 
 describe("DOM extraction", () => {
+  it("reads the whole image question outside the viewport without touching its DOM or scrolling", async () => {
+    document.body.innerHTML = `<section class="question"><h2>哪段代码正确？</h2><label>A.<img src="https://images.example.test/code-a.png"></label><label>B.<img src="https://images.example.test/code-b.png"></label></section>`;
+    const section = document.querySelector("section")!;
+    Object.defineProperty(section, "getBoundingClientRect", { value: () => ({ x: 0, y: -1000, width: 800, height: 5000, right: 800, bottom: 4000 }) });
+    const before = document.body.innerHTML;
+    const scroll = vi.spyOn(window, "scrollTo");
+    const parts = await collectQuestionVisualParts(section);
+    expect(parts).toEqual([{ text: "哪段代码正确？" }, { text: "A." }, { imageUrl: "https://images.example.test/code-a.png" }, { text: "B." }, { imageUrl: "https://images.example.test/code-b.png" }]);
+    expect(scroll).not.toHaveBeenCalled();
+    expect(document.body.innerHTML).toBe(before);
+    scroll.mockRestore();
+  });
+  it("keeps image-only options and their printed labels for screenshot recognition", () => {
+    document.body.innerHTML = `<section class="question"><h2>哪段代码可以正确排序？</h2><label><input type="radio">A.<img alt="代码选项 A"></label><label><input type="radio">B.<img alt="代码选项 B"></label></section>`;
+    const [found] = extractPageQuestions();
+    expect(found.question.options.map(({ label, text }) => [label, text])).toEqual([["A", ""], ["B", ""]]);
+    expect(found.question.stem).toBe("哪段代码可以正确排序？");
+    expect(found.question.warnings).toEqual(expect.arrayContaining(["INCOMPLETE_OPTIONS", "VISION_MODEL_REQUIRED"]));
+  });
+  it("recognizes image-only stems and options without inventing option text", () => {
+    document.body.innerHTML = `<section class="question"><div class="question-stem"><img></div><div class="question-options"><label><input type="checkbox"><img></label><label><input type="checkbox"><img></label></div></section>`;
+    const found = extractPageQuestions();
+    expect(found).toHaveLength(1);
+    expect(found[0].element).toBe(document.querySelector("section"));
+    expect(found[0].question).toMatchObject({ stem: "", questionType: "multiple", options: [{ label: "A", text: "" }, { label: "B", text: "" }] });
+  });
+  it("finds an image stem and its options without semantic question markup", () => {
+    document.body.innerHTML = `<div id="exam"><div><img></div><ul><li><label><input type="radio">A.<img></label></li><li><label><input type="radio">B.<img></label></li></ul></div>`;
+    const container = document.getElementById("exam")!;
+    Object.defineProperty(container, "getBoundingClientRect", { value: () => ({ x: 0, y: 0, width: 800, height: 5000, right: 800, bottom: 5000 }) });
+    const found = extractPageQuestions();
+    expect(found).toHaveLength(1);
+    expect(found[0].element).toBe(container);
+    expect(found[0].question.options.map((option) => option.label)).toEqual(["A", "B"]);
+  });
+  it("retains mixed text and image options with the correct labels", () => {
+    document.body.innerHTML = `<section class="question"><h2>正确的输出是？</h2><label>A. 42</label><label>B.<img alt="输出截图"></label><label>C. 抛出异常</label></section>`;
+    const [found] = extractPageQuestions();
+    expect(found.question.options.map(({ label, text }) => [label, text])).toEqual([["A", "42"], ["B", ""], ["C", "抛出异常"]]);
+    expect(found.question.warnings).toContain("VISION_MODEL_REQUIRED");
+  });
+  it("finds code image options in custom option containers", () => {
+    document.body.innerHTML = `<section class="question"><h2>哪段代码正确？</h2><div class="question-option"><span>A</span><img></div><div class="question-option"><span>B</span><img></div></section>`;
+    const found = extractPageQuestions();
+    expect(found).toHaveLength(1);
+    expect(found[0].element.tagName).toBe("SECTION");
+    expect(found[0].question.options.map((option) => option.label)).toEqual(["A", "B"]);
+  });
+  it("finds whole questions rendered as long images, separately from their page wrapper", () => {
+    document.body.innerHTML = `<article><section class="question"><img id="first"></section><section class="question"><canvas id="second"></canvas></section></article>`;
+    for (const [index, image] of [...document.querySelectorAll("img,canvas")].entries()) {
+      const rect = () => ({ x: 20, y: index * 5000, width: 800, height: 4200, right: 820, bottom: index * 5000 + 4200 });
+      Object.defineProperty(image, "getBoundingClientRect", { value: rect });
+      Object.defineProperty(image.parentElement!, "getBoundingClientRect", { value: rect });
+    }
+    const found = extractPageQuestions();
+    expect(found).toHaveLength(2);
+    expect(found.every(({ question }) => question.warnings.includes("VISION_MODEL_REQUIRED"))).toBe(true);
+    expect(found.every(({ question }) => question.options.length === 0)).toBe(true);
+  });
+  it("falls back to a standalone long question image without semantic markup", () => {
+    document.body.innerHTML = `<div><img id="long-question"></div>`;
+    const image = document.querySelector("img")!;
+    Object.defineProperty(image, "getBoundingClientRect", { value: () => ({ x: 20, y: -400, width: 800, height: 5000, right: 820, bottom: 4600 }) });
+    const found = extractPageQuestions(document.body, { x: 0, y: 400 });
+    expect(found).toHaveLength(1);
+    expect(found[0].element).toBe(image);
+    expect(found[0].question.sourceRect).toMatchObject({ y: 0, height: 5000 });
+  });
+  it("ignores decorative icons and excluded image advertisements during image fallback", () => {
+    document.body.innerHTML = `<nav><img></nav><section><img width="24" height="24"></section><div class="advertisement"><img id="ad-image"></div>`;
+    Object.defineProperty(document.getElementById("ad-image"), "getBoundingClientRect", { value: () => ({ x: 0, y: 0, width: 800, height: 4000, right: 800, bottom: 4000 }) });
+    expect(extractPageQuestions()).toEqual([]);
+  });
   it("chooses the current question instead of the whole multi-question page", () => {
     const target = document.getElementById("target")!;
     expect(findQuestionContainer(target).classList.contains("question")).toBe(true);

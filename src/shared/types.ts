@@ -87,10 +87,14 @@ export type WorkerRequest =
   | { type: "OCR"; requestId?: string; imageDataUrl: string; tiles?: VisionImage[]; rect: DOMRectLike; devicePixelRatio: number; useWebGpu?: boolean }
   | { type: "CANCEL_OCR"; requestId: string }
   | { type: "CROP_IMAGE"; imageDataUrl: string; rect: DOMRectLike; devicePixelRatio: number }
+  | { type: "COMPOSE_QUESTION_IMAGE"; parts: QuestionVisualPart[] }
+  | { type: "STITCH_SCROLL_CAPTURE"; pieces: ScrollCapturePiece[]; width: number; height: number; viewportWidth: number }
+  | { type: "STITCH_SCROLL_IMAGES"; pieces: ScrollCapturePiece[]; width: number; height: number; viewportWidth: number }
   | { type: "RELEASE_OCR" }
   | { type: "TEST_CONNECTIONS"; imageDataUrl: string }
   | { type: "CAPTURE_VISIBLE_TAB" }
   | { type: "GET_SETTINGS" }
+  | { type: "REVOKE_VISION_SITE"; origin: string }
   | { type: "CLEAR_SESSION" }
   | { type: "CLEAR_API_KEYS" };
 

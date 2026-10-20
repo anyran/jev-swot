@@ -15,6 +15,81 @@ function shadow(overlay: ResultOverlay): ShadowRoot { return (overlay as unknown
 function close(overlay: ResultOverlay) { shadow(overlay).querySelector<HTMLElement>('[data-action="close"]')?.click(); }
 
 describe("compact answer summary", () => {
+  it("shows a model timeout and retries only on click with the original capture and consent", () => {
+    const retry = vi.fn();
+    const overlay = new ResultOverlay(retry, vi.fn(), vi.fn(), vi.fn());
+    overlay.loading(question, true, "allow");
+    overlay.show({ ok: false, code: "MODEL_TIMEOUT", message: "模型请求超时（等待上限 180 秒）。", recoverable: true, question: { ...question } });
+    expect(shadow(overlay).querySelector('[role="alert"]')?.textContent).toContain("180 秒");
+    expect(shadow(overlay).querySelector(".spinner")).toBeNull();
+    expect(shadow(overlay).querySelector(".editor")).toBeNull();
+    expect(retry).not.toHaveBeenCalled();
+    shadow(overlay).querySelector<HTMLElement>('[data-action="retry-request"]')!.click();
+    expect(retry).toHaveBeenCalledWith(question, "allow", true);
+    expect(retry.mock.calls[0][0]).toBe(question);
+    close(overlay);
+  });
+  it("retries the same pending details instead of starting a new question", () => {
+    const details = vi.fn(), retry = vi.fn();
+    const overlay = new ResultOverlay(retry, vi.fn(), vi.fn(), vi.fn(), details);
+    overlay.loading(question);
+    overlay.show({ ok: true, detailToken: "same-capture", directAnswer: { answerOptionIds: [], answerLabels: ["B"], explanation: "参考解析", knowledgePoints: [], uncertainty: "低", model: "test" } });
+    overlay.detailsLoading();
+    overlay.showDetails({ ok: false, code: "MODEL_TIMEOUT", message: "模型请求超时。", recoverable: true });
+    shadow(overlay).querySelector<HTMLElement>('[data-action="retry-request"]')!.click();
+    expect(details).toHaveBeenCalledWith("same-capture");
+    expect(retry).not.toHaveBeenCalled();
+    close(overlay);
+  });
+  it("marks a reference answer whose review could not finish in both compact and detailed views", () => {
+    const overlay = new ResultOverlay(vi.fn(), vi.fn(), vi.fn(), vi.fn());
+    overlay.loading(question);
+    overlay.show({ ok: true, question, directAnswer: { answerOptionIds: ["option_2"], answerLabels: ["B"], explanation: "4 是偶数。", knowledgePoints: [], uncertainty: "较低", model: "test", consistency: "unverified", reviewWarning: "复核超时，仅供参考。" } });
+    expect(shadow(overlay).querySelector(".answer-compact")?.textContent).toContain("未复核");
+    expect(shadow(overlay).querySelector(".answer-compact")?.getAttribute("aria-label")).toContain("未完成复核");
+    shadow(overlay).querySelector<HTMLElement>('[data-action="toggle-details"]')!.click();
+    expect(shadow(overlay).textContent).toContain("复核超时，仅供参考。");
+    expect(shadow(overlay).querySelector(".editor")).toBeNull();
+    close(overlay);
+  });
+  it("clears a previous answer if details reveal a consistency failure", () => {
+    const overlay = new ResultOverlay(vi.fn(), vi.fn(), vi.fn(), vi.fn());
+    overlay.loading(question);
+    overlay.show({ ok: true, directAnswer: { answerOptionIds: ["option_2"], answerLabels: ["B"], explanation: "4 是偶数。", knowledgePoints: [], uncertainty: "较低", model: "test" } });
+    overlay.showDetails({ ok: false, code: "DETAILS_FAILED", message: "需复核：选项无法对应。", recoverable: true });
+    expect(shadow(overlay).textContent).toContain("需复核");
+    expect(shadow(overlay).querySelector(".answer-compact")).toBeNull();
+    expect((overlay as unknown as { directResult?: unknown }).directResult).toBeUndefined();
+    expect(shadow(overlay).textContent).toContain("需复核：选项无法对应。");
+    close(overlay);
+  });
+  it("shows only a spinner and cancel icon throughout recognition and removes them on cancel", () => {
+    const cancel = vi.fn();
+    const overlay = new ResultOverlay(vi.fn(), vi.fn(), vi.fn(), cancel);
+    overlay.loading(question, true);
+    for (const message of ["正在加载本地 PP-OCRv5 模型…", "正在让视觉模型直接判断可能答案…"]) {
+      overlay.progress(message);
+      expect(shadow(overlay).querySelector("section")?.textContent).toBe("×");
+      expect(shadow(overlay).querySelectorAll("button")).toHaveLength(1);
+      expect(shadow(overlay).querySelector(".spinner")).not.toBeNull();
+      expect(shadow(overlay).querySelector("main")).toBeNull();
+    }
+    const icon = shadow(overlay).querySelector<HTMLButtonElement>("[data-action='cancel']")!;
+    expect(icon.getAttribute("aria-label")).toBe("取消识别");
+    icon.click();
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(shadow(overlay).host.isConnected).toBe(false);
+  });
+  it("removes the overlay before cancelling an invalidated worker request", () => {
+    const cancel = vi.fn(() => { throw new Error("Extension context invalidated."); });
+    const overlay = new ResultOverlay(vi.fn(), vi.fn(), vi.fn(), cancel);
+    overlay.loading(question, true);
+    const host = shadow(overlay).host;
+    expect(host.isConnected).toBe(true);
+    shadow(overlay).querySelector<HTMLElement>('[data-action="cancel"]')!.click();
+    expect(host.isConnected).toBe(false);
+    expect(cancel).toHaveBeenCalledOnce();
+  });
   it("uses a subtle dark palette on light pages and a light palette on dark pages", () => {
     expect(overlayPaletteForLuminance(0.9)).toMatchObject({
       text: "rgba(17,24,39,.52)",
@@ -126,7 +201,8 @@ describe("compact answer summary", () => {
     expect(shadow(overlay).querySelector(".answer-compact")?.textContent).toBe("B");
     shadow(overlay).querySelector<HTMLElement>('[data-action="toggle-details"]')?.click();
     expect(loadDetails).toHaveBeenCalledWith("detail-1");
-    expect(shadow(overlay).textContent).toContain("正在识别题干和候选项");
+    expect(shadow(overlay).querySelector(".loading .spinner")).not.toBeNull();
+    expect(shadow(overlay).querySelector("section")?.textContent).toBe("×");
     overlay.showDetails({ ok: true, question, directAnswer: { answerOptionIds: ["option_2"], answerLabels: ["B"], explanation: "4 是偶数。", knowledgePoints: [], uncertainty: "题干信息充分。", model: "vision-model" } });
     expect(shadow(overlay).textContent).toContain("Which number is even?");
     close(overlay);
@@ -172,8 +248,15 @@ describe("compact answer summary", () => {
     const overlay = new ResultOverlay(retry, vi.fn(), vi.fn(), vi.fn());
     overlay.loading(question, true);
     overlay.show({ ok: false, code: "VISION_CONSENT_REQUIRED", message: "允许上传？", recoverable: true });
+    expect(retry).not.toHaveBeenCalled();
     shadow(overlay).querySelector<HTMLElement>('[data-action="allow-vision"]')?.click();
-    expect(retry).toHaveBeenCalledWith(question, "allow", true);
+    expect(retry).toHaveBeenCalledWith(question, "allow", true, false);
+
+    overlay.loading(question, true);
+    overlay.show({ ok: false, code: "VISION_CONSENT_REQUIRED", message: "允许上传？", recoverable: true });
+    shadow(overlay).querySelector<HTMLInputElement>("[data-remember-site]")!.checked = true;
+    shadow(overlay).querySelector<HTMLElement>('[data-action="allow-vision"]')?.click();
+    expect(retry).toHaveBeenLastCalledWith(question, "allow", true, true);
 
     overlay.loading(question, true);
     overlay.show({ ok: false, code: "VISION_CONSENT_REQUIRED", message: "允许上传？", recoverable: true });

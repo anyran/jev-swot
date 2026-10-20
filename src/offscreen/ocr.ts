@@ -1,6 +1,7 @@
 import * as ort from "onnxruntime-web/webgpu";
 import { groupOcrBoxes, inferVisualWarnings, parseOptionLine } from "../core/question";
-import type { DOMRectLike, RecognitionWarning } from "../shared/types";
+import { bitmapRect, imageTiles } from "./images";
+import type { DOMRectLike, RecognitionWarning, VisionImage } from "../shared/types";
 
 interface Point { x: number; y: number }
 interface Box { x: number; y: number; width: number; height: number; confidence: number; quad?: [Point, Point, Point, Point]; lowConfidenceRatio?: number }
@@ -12,6 +13,18 @@ export class PaddleOcr {
   private recognizer?: ort.InferenceSession;
   private dictionary?: string[];
   private backend: "wasm" | "webgpu" = "wasm";
+  async recognizeTiles(tiles: VisionImage[], useWebGpu = false, signal?: AbortSignal): Promise<OcrResult> {
+    throwIfAborted(signal);
+    if (!tiles.length) throw new Error("没有可识别的截图片段。");
+    const results: Array<{ rect: DOMRectLike; result: OcrResult }> = [];
+    for (const tile of tiles) {
+      throwIfAborted(signal);
+      const result = await this.recognize(tile.imageDataUrl, { x: 0, y: 0, width: tile.rect.width, height: tile.rect.height }, 1, useWebGpu, signal);
+      results.push({ rect: tile.rect, result });
+    }
+    throwIfAborted(signal);
+    return mergeOcrTiles(results);
+  }
   async initialize(useWebGpu = false): Promise<void> {
     const desiredBackend = useWebGpu && "gpu" in navigator ? "webgpu" : "wasm";
     if (this.detector && this.backend === desiredBackend) return;
@@ -61,16 +74,18 @@ export class PaddleOcr {
   private async recognizeLoaded(dataUrl: string, rect: DOMRectLike, dpr: number, signal?: AbortSignal): Promise<OcrResult> {
     throwIfAborted(signal);
     const bitmap = await createImageBitmap(await (await fetch(dataUrl)).blob());
-    let crop: ImageData;
-    let cropScale = 1;
     try {
-      throwIfAborted(signal);
-      const cropped = cropBitmap(bitmap, rect, dpr);
-      crop = cropped.image;
-      cropScale = cropped.scale;
-    } finally {
-      bitmap.close();
-    }
+      const bounds = bitmapRect(bitmap, rect, dpr);
+      const results: Array<{ rect: DOMRectLike; result: OcrResult }> = [];
+      for (const tile of imageTiles(bounds.width, bounds.height, 1200)) {
+        throwIfAborted(signal);
+        const crop = cropBitmap(bitmap, { ...tile, x: bounds.x + tile.x, y: bounds.y + tile.y }, 1);
+        results.push({ rect: tile, result: await this.recognizeCrop(crop.image, crop.scale, signal) });
+      }
+      return results.length === 1 ? results[0].result : mergeOcrTiles(results);
+    } finally { bitmap.close(); }
+  }
+  private async recognizeCrop(crop: ImageData, cropScale: number, signal?: AbortSignal): Promise<OcrResult> {
     const candidates = [crop, enhanceGrayscale(crop), adaptiveThreshold(crop)];
     const attempts: OcrResult[] = [];
     for (const candidate of candidates) { throwIfAborted(signal); attempts.push(await this.recognizeVariant(candidate, 0, signal)); }
@@ -98,7 +113,7 @@ export class PaddleOcr {
     const detResult = await this.detector!.run({ [this.detector!.inputNames[0]]: detTensor });
     throwIfAborted(signal);
     const output = detResult[this.detector!.outputNames[0]];
-    const boxes = probabilityBoxes(output.data as Float32Array, output.dims, crop.width / detImage.width, crop.height / detImage.height).sort((a, b) => b.confidence - a.confidence).slice(0, 64);
+    const boxes = probabilityBoxes(output.data as Float32Array, output.dims, crop.width / detImage.width, crop.height / detImage.height).sort((a, b) => b.confidence - a.confidence).slice(0, 256);
     const results: Array<Box & { text: string }> = [];
     for (let offset = 0; offset < boxes.length; offset += 8) {
       throwIfAborted(signal);
@@ -124,6 +139,31 @@ export class PaddleOcr {
     if (warnings.includes("POSSIBLE_DIAGRAM") || warnings.includes("POSSIBLE_FORMULA")) warnings.push("VISION_MODEL_REQUIRED");
     return { text, confidence, warnings: [...new Set(warnings)], boxes: results, backend: this.backend, rotation };
   }
+}
+
+export function mergeOcrTiles(tiles: Array<{ rect: DOMRectLike; result: OcrResult }>): OcrResult {
+  const boxes: OcrResult["boxes"] = [];
+  for (const { rect, result } of tiles) for (const box of result.boxes) {
+    const mapped = { ...box, x: box.x + rect.x, y: box.y + rect.y, quad: box.quad?.map((point) => ({ x: point.x + rect.x, y: point.y + rect.y })) as Box["quad"] };
+    const duplicate = boxes.findIndex((existing) => {
+      const left = Math.max(existing.x, mapped.x), top = Math.max(existing.y, mapped.y);
+      const right = Math.min(existing.x + existing.width, mapped.x + mapped.width), bottom = Math.min(existing.y + existing.height, mapped.y + mapped.height);
+      const overlap = Math.max(0, right - left) * Math.max(0, bottom - top) / Math.max(1, Math.min(existing.width * existing.height, mapped.width * mapped.height));
+      return overlap > 0.6 && (existing.text.includes(mapped.text) || mapped.text.includes(existing.text));
+    });
+    if (duplicate < 0) boxes.push(mapped);
+    else if (mapped.text.length > boxes[duplicate].text.length || (mapped.text.length === boxes[duplicate].text.length && mapped.confidence > boxes[duplicate].confidence)) boxes[duplicate] = mapped;
+  }
+  const ordered = sortTextBoxes(boxes);
+  const weight = tiles.reduce((sum, tile) => sum + Math.max(1, tile.result.boxes.length), 0);
+  return {
+    text: groupOcrBoxes(ordered).map((line) => line.text).join("\n"),
+    boxes: ordered,
+    confidence: tiles.reduce((sum, tile) => sum + tile.result.confidence * Math.max(1, tile.result.boxes.length), 0) / Math.max(1, weight),
+    warnings: [...new Set(tiles.flatMap((tile) => tile.result.warnings))],
+    backend: tiles[0].result.backend,
+    rotation: 0
+  };
 }
 
 function qualityScore(result: OcrResult): number {

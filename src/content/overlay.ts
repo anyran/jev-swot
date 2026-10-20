@@ -61,13 +61,20 @@ export class ResultOverlay {
   private position = { left: 16, top: 16 };
   private expanded = false;
   private captureAuthorized = false;
-  constructor(private retry: (q: ExtractedQuestion, visionConsent?: "allow" | "deny", captureAuthorized?: boolean) => void, private explain: (q: ExtractedQuestion, p: ProbabilityResult) => void, private direct: (q: ExtractedQuestion) => void, private cancel: () => void, private loadDetails: (token: string) => void = () => undefined) {
+  private requestQuestion?: ExtractedQuestion;
+  private requestKind: "analyze" | "direct" | "details" = "analyze";
+  private visionConsent?: "allow" | "deny";
+  constructor(private retry: (q: ExtractedQuestion, visionConsent?: "allow" | "deny", captureAuthorized?: boolean, rememberSite?: boolean) => void, private explain: (q: ExtractedQuestion, p: ProbabilityResult) => void, private direct: (q: ExtractedQuestion) => void, private cancel: () => void, private loadDetails: (token: string) => void = () => undefined) {
     this.host.dataset.jevSwotRoot = "true";
     this.root = this.host.attachShadow({ mode: "closed" });
   }
   dismiss() {
-    this.cancel();
+    this.host.remove();
+    try { this.cancel(); }
+    catch { /* Closing the local overlay never depends on the worker context. */ }
     this.question = undefined;
+    this.requestQuestion = undefined;
+    this.visionConsent = undefined;
     this.probability = undefined;
     this.directResult = undefined;
     this.preview = undefined;
@@ -75,16 +82,22 @@ export class ResultOverlay {
     this.diagnostic = undefined;
     this.detailsLoaded = false;
     this.captureAuthorized = false;
-    this.host.remove();
   }
-  loading(question: ExtractedQuestion, captureAuthorized = false) { this.question = question; this.probability = undefined; this.directResult = undefined; this.preview = undefined; this.detailToken = undefined; this.diagnostic = undefined; this.detailsLoaded = false; this.captureAuthorized = captureAuthorized; this.expanded = false; this.progress("正在准备识别…"); }
+  suspend() {
+    const previous = this.host.style.visibility;
+    this.host.style.visibility = "hidden";
+    return () => { this.host.style.visibility = previous; };
+  }
+  loading(question: ExtractedQuestion, captureAuthorized = false, visionConsent?: "allow" | "deny") { this.requestQuestion = question; this.requestKind = "analyze"; this.visionConsent = visionConsent; this.question = question; this.probability = undefined; this.directResult = undefined; this.preview = undefined; this.detailToken = undefined; this.diagnostic = undefined; this.detailsLoaded = false; this.captureAuthorized = captureAuthorized; this.expanded = false; this.progress("正在准备识别…"); }
   showExisting(question: ExtractedQuestion, response: WorkerResponse, captureAuthorized = false) {
     this.question = question;
+    this.requestQuestion = question;
+    this.requestKind = "analyze";
     this.captureAuthorized = captureAuthorized;
     this.show(response);
   }
-  directLoading(question: ExtractedQuestion) { this.question = question; this.probability = undefined; this.directResult = undefined; this.preview = undefined; this.detailToken = undefined; this.diagnostic = undefined; this.detailsLoaded = true; this.expanded = false; this.progress("正在请求普通模型答题…"); }
-  progress(message: string) { this.render(`<div class="status"><span class="spinner"></span>${escapeHtml(message)} <button data-action="cancel">取消</button></div>`); }
+  directLoading(question: ExtractedQuestion) { this.requestQuestion = question; this.requestKind = "direct"; this.question = question; this.probability = undefined; this.directResult = undefined; this.preview = undefined; this.detailToken = undefined; this.diagnostic = undefined; this.detailsLoaded = true; this.expanded = false; this.progress("正在请求普通模型答题…"); }
+  progress(_message: string) { this.render("", true); }
   show(response: WorkerResponse) {
     if (response.question) this.question = response.question;
     if (response.preview) this.preview = response.preview;
@@ -92,11 +105,11 @@ export class ResultOverlay {
     if (response.ok && response.diagnostic) this.diagnostic = response.diagnostic;
     if (response.question) this.detailsLoaded = true;
     if (!response.ok) {
+      this.directResult = undefined;
+      this.probability = undefined;
       this.expanded = true;
-      const consent = response.code === "VISION_CONSENT_REQUIRED" ? `<div class="actions"><button data-action="local-only">仅本地 OCR（不上传截图）</button><button class="primary" data-action="allow-vision">允许本次上传</button></div>` : "";
-      const canRetryDirect = response.code === "JEV_KEY_MISSING" || response.code === "DIRECT_ANSWER_FAILED";
-      const direct = canRetryDirect && this.question ? `<div class="actions"><button class="primary" data-action="direct-answer">普通模型直接答题</button></div><small>只发送已确认的题干和选项，不上传截图。</small>` : "";
-      this.render(`<div class="error">${escapeHtml(response.message)}</div>${consent}${direct}${response.code === "VISION_CONSENT_REQUIRED" ? "" : this.editor()}`); return;
+      this.render(this.failureDetails(response));
+      return;
     }
     if (response.directAnswer) {
       this.directResult = response.directAnswer;
@@ -111,7 +124,7 @@ export class ResultOverlay {
     this.expanded = false;
     this.render(this.compact());
   }
-  detailsLoading() { this.expanded = true; this.render(`<div class="status"><span class="spinner"></span>正在识别题干和候选项… <button data-action="cancel">取消</button></div>`); }
+  detailsLoading() { this.requestKind = "details"; this.progress(""); }
   showDetails(response: WorkerResponse) {
     if (!response.ok) { this.show(response); return; }
     if (response.question) { this.question = response.question; this.detailsLoaded = true; }
@@ -127,6 +140,9 @@ export class ResultOverlay {
   private compact() {
     if (this.directResult) {
       const answer = escapeHtml(this.directResult.answerLabels.join("、"));
+      if (this.directResult.consistency === "unverified") {
+        return `<div class="answer-compact" data-uncertain="true" aria-label="参考答案 ${answer}，未完成复核" title="${escapeHtml(this.directResult.reviewWarning ?? "未完成复核，仅供参考")} "><strong>${answer}</strong> <small>未复核</small></div>`;
+      }
       return `<div class="answer-compact" aria-label="答案 ${answer}"><strong>${answer}</strong></div>`;
     }
     const probability = this.probability; if (!probability) return "";
@@ -147,12 +163,22 @@ export class ResultOverlay {
     const confidence = p.confidence == null ? `多选项概率相互独立，不合计为 100%${summary.uncertain ? " · 不确定" : ""}` : `整体置信度 ${(p.confidence * 100).toFixed(0)}%${summary.uncertain ? " · 不确定" : ""}`;
     return `<div class="detail-view"><div class="rows">${rows}</div><small>${confidence} · ${escapeHtml(p.model)}</small>${this.warnings()}<div class="actions"><button data-action="edit">校正题目</button><button data-action="direct-answer">普通模型答题</button><button class="primary" data-action="explain">答案解析</button></div><small>普通模型答题只发送已确认的题干、上下文和选项，不上传截图。</small><div id="explanation"></div></div>`;
   }
+  private failureDetails(response: Extract<WorkerResponse, { ok: false }>) {
+    if (response.code === "MODEL_TIMEOUT" || /后台请求中断|message.*(?:port|channel).*closed/i.test(response.message)) {
+      return `<div class="error" role="alert">${escapeHtml(response.message)}</div><div class="actions"><button class="primary" data-action="retry-request">重试本次识别</button></div>`;
+    }
+    const consent = response.code === "VISION_CONSENT_REQUIRED" ? `<label class="remember-site"><input type="checkbox" data-remember-site>当前网站后续都允许</label><div class="actions"><button data-action="local-only">仅本地 OCR（不上传截图）</button><button class="primary" data-action="allow-vision">允许本次上传</button></div>` : "";
+    const canRetryDirect = response.code === "JEV_KEY_MISSING" || response.code === "DIRECT_ANSWER_FAILED";
+    const direct = canRetryDirect && this.question ? `<div class="actions"><button class="primary" data-action="direct-answer">普通模型直接答题</button></div><small>只发送已确认的题干和选项，不上传截图。</small>` : "";
+    return `<div class="error">${escapeHtml(response.message)}</div>${consent}${direct}${response.code === "VISION_CONSENT_REQUIRED" ? "" : this.editor()}`;
+  }
   private directDetails() {
     const result = this.directResult; if (!result) return "";
     const points = result.knowledgePoints.length ? `<ul>${result.knowledgePoints.map((point) => `<li>${escapeHtml(point)}</li>`).join("")}</ul>` : "";
     const recognized = this.detailsLoaded && this.question?.stem ? `<div class="recognized-question"><b>题干</b><p>${escapeHtml(this.question.stem)}</p><b>候选项</b><ol>${this.question.options.map((option) => `<li><strong>${escapeHtml(option.label)}</strong> ${escapeHtml(option.text)}</li>`).join("")}</ol></div>` : `<small>点击详情后识别题干和候选项；当前先显示模型给出的可能答案。</small>`;
     const diagnostic = this.diagnostic ? `<small>${escapeHtml(this.diagnostic)}</small>` : "";
-    return `<div class="detail-view"><p><strong>可能答案：${escapeHtml(result.answerLabels.join("、"))}</strong> · ${escapeHtml(result.model)}</p>${recognized}${diagnostic}<p class="explanation-copy">${escapeHtml(result.explanation)}</p>${points}<small>不确定性：${escapeHtml(result.uncertainty)}</small>${this.warnings()}<div class="actions"><button data-action="edit">校正题目</button></div></div>`;
+    const reviewWarning = result.consistency === "unverified" ? `<div class="warning">${escapeHtml(result.reviewWarning ?? "未完成复核，仅供参考。")}</div>` : "";
+    return `<div class="detail-view"><p><strong>可能答案：${escapeHtml(result.answerLabels.join("、"))}</strong> · ${escapeHtml(result.model)}</p>${reviewWarning}${recognized}${diagnostic}<p class="explanation-copy">${escapeHtml(result.explanation)}</p>${points}<small>不确定性：${escapeHtml(result.uncertainty)}</small>${this.warnings()}<div class="actions"><button data-action="edit">校正题目</button></div></div>`;
   }
   private warnings() { return this.question?.warnings.length ? `<div class="warning">${this.question.warnings.map(warningText).join("；")}</div>` : ""; }
   private editor() {
@@ -167,16 +193,18 @@ export class ResultOverlay {
     const overallConfidence = this.question ? `整体识别置信度 ${(this.question.recognitionConfidence * 100).toFixed(0)}% · ` : "";
     return `<details class="preview" open><summary>识别原图、OCR 文本与文本框</summary><div class="preview-image"><img src="${escapeHtml(p.imageDataUrl)}" alt="本次识别的题目截图">${boxes}</div><pre class="ocr-text">${escapeHtml(rawText || "（未检测到文字）")}</pre>${excluded}<small>${overallConfidence}点击或悬停文本框可查看逐项 OCR 置信度；截图仅保留在本次覆盖层内。</small></details>`;
   }
-  private render(content: string) {
+  private render(content: string, loading = false) {
     if (!this.host.isConnected) document.documentElement.append(this.host);
     const toggle = this.probability || this.directResult
       ? `<button type="button" class="details-toggle" data-action="toggle-details" aria-label="${this.expanded ? "收起详情" : "查看详情"}" title="${this.expanded ? "收起详情" : "查看详情"}"><span class="chevron" aria-hidden="true"></span></button>`
       : "";
     const palette = this.nearbyPalette();
     const paletteStyle = Object.entries(palette).map(([name, value]) => `--jev-${name}:${value}`).join(";");
-    this.root.innerHTML = `<style>${CSS_TEXT}</style><section class="${this.expanded ? "expanded" : "compact"}" style="left:${this.position.left}px;top:${this.position.top}px;${paletteStyle}"><header><b>做题 Jev</b><span>${toggle}<button data-action="close">×</button></span></header><main>${content}</main></section>`;
+    this.root.innerHTML = loading
+      ? `<style>${CSS_TEXT}</style><section class="compact loading" style="left:${this.position.left}px;top:${this.position.top}px;${paletteStyle}"><header role="status" aria-label="正在识别"><span class="spinner" aria-hidden="true"></span><button type="button" class="cancel-icon" data-action="cancel" aria-label="取消识别">×</button></header></section>`
+      : `<style>${CSS_TEXT}</style><section class="${this.expanded ? "expanded" : "compact"}" style="left:${this.position.left}px;top:${this.position.top}px;${paletteStyle}"><header><b>做题 Jev</b><span>${toggle}<button data-action="close">×</button></span></header><main>${content}</main></section>`;
     this.root.querySelector('[data-action="close"]')?.addEventListener("click", () => this.dismiss());
-    this.root.querySelector('[data-action="cancel"]')?.addEventListener("click", () => { this.cancel(); this.expanded = true; this.render(`<div class="warning">已取消当前请求。</div>${this.editor()}`); });
+    this.root.querySelector('[data-action="cancel"]')?.addEventListener("click", () => this.dismiss());
     this.root.querySelector('[data-action="toggle-details"]')?.addEventListener("click", () => {
       if (this.expanded) { this.expanded = false; this.render(this.compact()); return; }
       if (this.directResult && this.detailToken && !this.detailsLoaded) { this.detailsLoading(); this.loadDetails(this.detailToken); return; }
@@ -186,8 +214,17 @@ export class ResultOverlay {
     this.root.querySelector('[data-action="explain"]')?.addEventListener("click", () => { if (this.question && this.probability) { this.explanation("正在生成解析…"); this.explain(this.question, this.probability); } });
     this.root.querySelector('[data-action="direct-answer"]')?.addEventListener("click", () => { if (this.question) this.direct(this.question); });
     this.root.querySelector('[data-action="retry"]')?.addEventListener("click", () => this.submitEdit());
+    this.root.querySelector('[data-action="retry-request"]')?.addEventListener("click", () => {
+      if (this.requestKind === "details" && this.detailToken) { this.loadDetails(this.detailToken); return; }
+      const question = this.requestQuestion ?? this.question;
+      if (!question) return;
+      if (this.requestKind === "direct") this.direct(question);
+      else this.retry(question, this.visionConsent, this.captureAuthorized);
+    });
     this.root.querySelector('[data-action="local-only"]')?.addEventListener("click", () => { if (this.question) this.retry(this.question, "deny", this.captureAuthorized); });
-    this.root.querySelector('[data-action="allow-vision"]')?.addEventListener("click", () => { if (this.question) this.retry(this.question, "allow", this.captureAuthorized); });
+    this.root.querySelector('[data-action="allow-vision"]')?.addEventListener("click", () => {
+      if (this.question) this.retry(this.question, "allow", this.captureAuthorized, !!this.root.querySelector<HTMLInputElement>("[data-remember-site]")?.checked);
+    });
     this.root.querySelectorAll<HTMLElement>("[data-option-id]").forEach((row) => row.addEventListener("click", () => this.highlightOption(row.dataset.optionId!)));
     this.root.querySelectorAll<HTMLElement>(".ocr-box").forEach((box) => box.addEventListener("click", () => { const summary = box.getAttribute("title"); if (summary) box.setAttribute("data-label", summary); }));
     this.bindDragging();
@@ -230,11 +267,7 @@ export class ResultOverlay {
     if (!rect) return;
     const documentSpace = this.question?.coordinateSpace === "document";
     if (documentSpace && (rect.x + rect.width < window.scrollX || rect.x > window.scrollX + window.innerWidth || rect.y + rect.height < window.scrollY || rect.y > window.scrollY + window.innerHeight)) {
-      window.scrollTo({
-        left: Math.max(0, rect.x - (window.innerWidth - rect.width) / 2),
-        top: Math.max(0, rect.y - (window.innerHeight - rect.height) / 2),
-        behavior: "instant"
-      });
+      return;
     }
     const x = documentSpace ? rect.x - window.scrollX : rect.x;
     const y = documentSpace ? rect.y - window.scrollY : rect.y;
@@ -272,6 +305,7 @@ export class ResultOverlay {
 function warningText(w: string) { return ({ LOW_OCR_CONFIDENCE: "OCR 置信度较低", POSSIBLE_FORMULA: "可能包含公式", POSSIBLE_DIAGRAM: "可能依赖图形", INCOMPLETE_OPTIONS: "选项可能不完整", VISION_MODEL_REQUIRED: "建议使用视觉模型", VISION_MODEL_UNSUPPORTED: "当前视觉模型不支持图片，已降级到本地 OCR", VISION_SERVICE_UNAVAILABLE: "视觉服务暂时不可用，已降级到本地 OCR", DOM_OCR_CONFLICT: "网页文字与 OCR 结果冲突", STRUCTURE_REVIEW_REQUIRED: "题目结构尚未确认，请校正" } as Record<string, string>)[w] ?? w; }
 function escapeHtml(value: string) { return value.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!); }
 const CSS_TEXT = `
+.remember-site{display:flex;align-items:center;gap:6px;margin:8px 0;font-size:12px}.remember-site input{width:14px;height:14px;margin:0}
 :host{all:initial}
 section{position:fixed;z-index:2147483647;left:12px;top:12px;width:220px;max-width:calc(100vw - 24px);max-height:calc(100vh - 24px);overflow:auto;background:transparent;color:var(--jev-text,#111827);border:0;border-radius:0;box-shadow:none;font:13px/1.4 system-ui,sans-serif;text-shadow:var(--jev-shadow,0 1px 2px rgba(255,255,255,.98),0 -1px 2px rgba(255,255,255,.98),1px 0 2px rgba(255,255,255,.98),-1px 0 2px rgba(255,255,255,.98));transition:opacity .16s ease}
 section.compact{width:max-content;min-width:0;border-radius:0;background:transparent;box-shadow:none;opacity:.62}
@@ -280,6 +314,9 @@ section.compact header{border-bottom:0;padding:4px 6px;gap:4px}
 section.compact header>b{display:none}
 section.compact header button{font-size:11px;padding:1px 4px}
 section.compact main{padding:3px 8px 5px}
+section.loading header{padding:2px 4px;gap:6px;justify-content:flex-start;align-items:center}
+section.loading .spinner{width:12px;height:12px;margin:0;border-color:var(--jev-bar,rgba(17,24,39,.2));border-top-color:var(--jev-strong,#111827)}
+section.loading header .cancel-icon{display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;padding:0;border:0;border-radius:0;background:transparent;font-size:18px;line-height:1;color:var(--jev-text,#111827)}
 section.expanded{width:360px;max-width:calc(100vw - 24px)}
 header{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 10px;border-bottom:0;cursor:move}
 header span{display:flex;gap:4px}

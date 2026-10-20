@@ -7,6 +7,10 @@ import { copyThirdPartyLicenses } from "./scripts/copy-third-party-licenses.mjs"
 export default defineConfig({
   plugins: [react(), {
     name: "release-legal-documents",
+    generateBundle(_options, bundle) {
+      const content = bundle["assets/content.js"];
+      if (content?.type === "chunk") content.code = `(() => {\n${content.code}\n})();`;
+    },
     async closeBundle() {
       await Promise.all([
         copyFile(resolve(import.meta.dirname, "LICENSE"), resolve(import.meta.dirname, "dist/LICENSE")),

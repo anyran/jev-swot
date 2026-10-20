@@ -13,6 +13,7 @@ if (!manifest.host_permissions?.includes("https://api.typesafe.ai/*")) throw new
 if (!manifest.optional_host_permissions?.includes("https://*/*") || !manifest.optional_host_permissions?.includes("http://*/*")) throw new Error("dist manifest is missing optional OpenAI-compatible host permissions");
 if (manifest.background?.service_worker !== "assets/background.js" || manifest.background?.type !== "module") throw new Error("dist manifest background service worker is out of date");
 if (manifest.options_page !== "options.html" || manifest.content_scripts?.length) throw new Error("dist manifest must use dynamic content-script registration for optional page access");
+if (manifest.commands?.["capture-page"]?.suggested_key?.default !== "Alt+Shift+X") throw new Error("dist manifest current-view shortcut is missing");
 const shortcut = manifest.commands?.["select-question"];
 if (shortcut?.suggested_key?.default !== "Ctrl+Shift+Y" || shortcut?.suggested_key?.mac !== "Command+Shift+Y") throw new Error("dist manifest shortcut defaults are out of date");
 const alternateShortcut = manifest.commands?.["select-question-alt"];
@@ -40,7 +41,7 @@ for (const entry of licenseManifest) for (const filename of entry.licenseFiles ?
 }
 if (!licenseAssets.has("ONNXRuntime-ThirdPartyNotices.txt")) throw new Error("dist is missing the upstream ONNX Runtime third-party notices");
 const privacyPage = await readFile(new URL("../docs/privacy.html", import.meta.url), "utf8");
-if (!privacyPage.includes("普通模型答题") || !privacyPage.includes("不上传截图") || !privacyPage.includes("chrome.storage.local") || !privacyPage.includes("清除 API Key") || !privacyPage.includes("开始整页分析") || !privacyPage.includes("逐屏扫描主网页及浏览器允许读取的 HTTP/HTTPS 嵌入框架") || !privacyPage.includes("框架视觉题不会自动截图")) throw new Error("public privacy page is missing the page-and-frame scan or persisted-configuration data-flow disclosure");
+if (!privacyPage.includes("普通模型答题") || !privacyPage.includes("不上传截图") || !privacyPage.includes("chrome.storage.local") || !privacyPage.includes("清除 API Key") || !privacyPage.includes("当前可见画面") || !privacyPage.includes("前台滚动") || !privacyPage.includes("原滚动位置") || !privacyPage.includes("不弹出开始确认") || !privacyPage.includes("Alt + Shift + X") || !privacyPage.includes("不打开其他标签页")) throw new Error("public privacy page is missing the current-view screenshot or persisted-configuration data-flow disclosure");
 for (const model of ["ppocrv5-mobile-det.onnx", "ppocrv5-mobile-rec.onnx", "ppocrv5-dict.txt", "model-manifest.json"]) await readFile(new URL(`../dist/models/${model}`, import.meta.url));
 const modelManifest = JSON.parse(await readFile(new URL("../dist/models/model-manifest.json", import.meta.url), "utf8"));
 for (const [filename, metadata] of Object.entries(modelManifest.files ?? {})) {

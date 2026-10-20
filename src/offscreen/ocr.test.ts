@@ -1,6 +1,42 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import * as ort from "onnxruntime-web/webgpu";
-import { decodeCtc, detectFormulaLayout, mapBoxToSource, PaddleOcr, projectQuadPoint, sortTextBoxes, unrotateBox } from "./ocr";
+import { decodeCtc, detectFormulaLayout, mapBoxToSource, mergeOcrTiles, PaddleOcr, projectQuadPoint, sortTextBoxes, unrotateBox, type OcrResult } from "./ocr";
+
+describe("long screenshot OCR", () => {
+  it("reads native image tiles rather than the overview and merges their global coordinates", async () => {
+    const engine = new PaddleOcr();
+    const recognize = vi.spyOn(engine, "recognize").mockImplementation(async (url) => ({ text: "", confidence: .9, backend: "wasm", warnings: [], boxes: [{ x: 10, y: 20, width: 100, height: 20, confidence: .9, text: url.endsWith("first") ? "A. code" : "D. final code" }] }));
+    const result = await engine.recognizeTiles([
+      { imageDataUrl: "data:image/png;base64,first", rect: { x: 0, y: 0, width: 1000, height: 1600 } },
+      { imageDataUrl: "data:image/png;base64,last", rect: { x: 0, y: 34400, width: 1000, height: 1600 } }
+    ]);
+    expect(result.boxes.map(box => [box.text, box.y])).toEqual([["A. code", 20], ["D. final code", 34420]]);
+    expect(recognize).toHaveBeenCalledTimes(2);
+    expect(recognize.mock.calls[1][1]).toEqual({ x: 0, y: 0, width: 1000, height: 1600 });
+    recognize.mockRestore();
+  });
+  it("stops a tiled OCR job between images without returning partial text", async () => {
+    const engine = new PaddleOcr(), controller = new AbortController();
+    const recognize = vi.spyOn(engine, "recognize").mockImplementation(async () => {
+      controller.abort();
+      return { text: "partial", boxes: [], confidence: .9, backend: "wasm", warnings: [] };
+    });
+    await expect(engine.recognizeTiles([0, 1440].map(y => ({ imageDataUrl: "data:image/png;base64,tile", rect: { x: 0, y, width: 1000, height: 1600 } })), false, controller.signal)).rejects.toThrow("已取消");
+    expect(recognize).toHaveBeenCalledOnce();
+    recognize.mockRestore();
+  });
+  it("merges overlapping tiles without duplicating lines or removing repeated code on different rows", () => {
+    const result = (boxes: OcrResult["boxes"]): OcrResult => ({ text: "", boxes, confidence: 0.9, warnings: [], backend: "wasm" });
+    const box = (text: string, y: number, confidence = 0.9) => ({ text, x: 20, y, width: 150, height: 20, confidence });
+    const merged = mergeOcrTiles([
+      { rect: { x: 0, y: 0, width: 800, height: 1200 }, result: result([box("题干", 20), box("A. print(1)", 1100), box("print(1)", 1140)]) },
+      { rect: { x: 0, y: 1040, width: 800, height: 1200 }, result: result([box("A. print(1)", 60, 0.95), box("print(1)", 100), box("B. print(2)", 600)]) }
+    ]);
+    expect(merged.boxes.map(({ text, y }) => [text, y])).toEqual([["题干", 20], ["A. print(1)", 1100], ["print(1)", 1140], ["B. print(2)", 1640]]);
+    expect(merged.boxes[1].confidence).toBe(0.95);
+    expect(merged.text.match(/A\. print\(1\)/g)).toHaveLength(1);
+  });
+});
 
 describe("OCR perspective mapping", () => {
   it("maps destination corners onto a skewed source quadrilateral", () => {
