@@ -1,3 +1,4 @@
+import { expandCompactFailure } from "./overlay-smoke.mjs";
 import { isAnswerReview, consistentAnswerReview } from "./answer-review-mock.mjs";
 import puppeteer from "puppeteer-core";
 import { access, cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -108,7 +109,7 @@ try {
     const state=await quiz.evaluate(()=>({y:scrollY,inner:document.querySelector('#panel')?.scrollTop,html:document.body.innerHTML}));
     await quiz.evaluate(()=>{window.__scrolls=0;window.__panelScrolls=0});
     const before=requests.length,fetches=imageFetches,tabs=(await browser.pages()).length;
-    await trigger();await until(async()=>(await text()).includes('允许本次上传'),`${kind} foreground scrolling and restoration`);
+    await trigger();await expandCompactFailure(session);await until(async()=>(await text()).includes('允许本次上传'),`${kind} foreground scrolling and restoration`);
     const after=await quiz.evaluate(()=>({y:scrollY,inner:document.querySelector('#panel')?.scrollTop,html:document.body.innerHTML,outerScrolls:window.__scrolls,innerScrolls:window.__panelScrolls}));
     if(after.y!==state.y||after.inner!==state.inner||after.html!==state.html||requests.length!==before)throw new Error(`Capture did not restore the page before upload consent: ${JSON.stringify(after)}`);
     if(kind==='document'?after.outerScrolls<2:after.innerScrolls<2)throw new Error('Capture did not scroll in the foreground');
@@ -139,7 +140,7 @@ try {
     return {html:document.body.innerHTML,y:scrollY,top:panel.scrollTop,height:panel.scrollHeight,area:{x:area.x,y:area.y,width:panel.clientWidth,height:panel.clientHeight},images:[...panel.querySelectorAll('img')].map(img=>{const rect=img.getBoundingClientRect();return {x:rect.x-area.x,y:rect.y-area.y+panel.scrollTop,width:rect.width,height:rect.height}})};
   });
   const longBefore=requests.length,longReviews=reviews.length,longFetches=imageFetches;
-  await trigger();await until(async()=>(await text()).includes('允许本次上传'),'long code automatic capture beyond 24 million pixels');
+  await trigger();await expandCompactFailure(session);await until(async()=>(await text()).includes('允许本次上传'),'long code automatic capture beyond 24 million pixels');
   const restored=await quiz.evaluate(()=>({y:scrollY,top:document.querySelector('#panel').scrollTop,html:document.body.innerHTML}));
   if(restored.y!==longState.y||restored.top!==longState.top||restored.html!==longState.html||requests.length!==longBefore)throw new Error('Long code page was not restored before consent');
   await click('允许本次上传');await until(async()=>(await text()).includes('答案 D'),'long code native tile answer');

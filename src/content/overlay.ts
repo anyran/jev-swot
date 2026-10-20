@@ -54,6 +54,7 @@ export class ResultOverlay {
   private question?: ExtractedQuestion;
   private probability?: ProbabilityResult;
   private directResult?: DirectAnswerResult;
+  private failure?: Extract<WorkerResponse, { ok: false }>;
   private preview?: RecognitionPreview;
   private detailToken?: string;
   private diagnostic?: string;
@@ -77,6 +78,7 @@ export class ResultOverlay {
     this.visionConsent = undefined;
     this.probability = undefined;
     this.directResult = undefined;
+    this.failure = undefined;
     this.preview = undefined;
     this.detailToken = undefined;
     this.diagnostic = undefined;
@@ -88,7 +90,7 @@ export class ResultOverlay {
     this.host.style.visibility = "hidden";
     return () => { this.host.style.visibility = previous; };
   }
-  loading(question: ExtractedQuestion, captureAuthorized = false, visionConsent?: "allow" | "deny") { this.requestQuestion = question; this.requestKind = "analyze"; this.visionConsent = visionConsent; this.question = question; this.probability = undefined; this.directResult = undefined; this.preview = undefined; this.detailToken = undefined; this.diagnostic = undefined; this.detailsLoaded = false; this.captureAuthorized = captureAuthorized; this.expanded = false; this.progress("正在准备识别…"); }
+  loading(question: ExtractedQuestion, captureAuthorized = false, visionConsent?: "allow" | "deny") { this.requestQuestion = question; this.requestKind = "analyze"; this.visionConsent = visionConsent; this.question = question; this.probability = undefined; this.directResult = undefined; this.failure = undefined; this.preview = undefined; this.detailToken = undefined; this.diagnostic = undefined; this.detailsLoaded = false; this.captureAuthorized = captureAuthorized; this.expanded = false; this.progress("正在准备识别…"); }
   showExisting(question: ExtractedQuestion, response: WorkerResponse, captureAuthorized = false) {
     this.question = question;
     this.requestQuestion = question;
@@ -96,7 +98,7 @@ export class ResultOverlay {
     this.captureAuthorized = captureAuthorized;
     this.show(response);
   }
-  directLoading(question: ExtractedQuestion) { this.requestQuestion = question; this.requestKind = "direct"; this.question = question; this.probability = undefined; this.directResult = undefined; this.preview = undefined; this.detailToken = undefined; this.diagnostic = undefined; this.detailsLoaded = true; this.expanded = false; this.progress("正在请求普通模型答题…"); }
+  directLoading(question: ExtractedQuestion) { this.requestQuestion = question; this.requestKind = "direct"; this.question = question; this.probability = undefined; this.directResult = undefined; this.failure = undefined; this.preview = undefined; this.detailToken = undefined; this.diagnostic = undefined; this.detailsLoaded = true; this.expanded = false; this.progress("正在请求普通模型答题…"); }
   progress(_message: string) { this.render("", true); }
   show(response: WorkerResponse) {
     if (response.question) this.question = response.question;
@@ -104,23 +106,28 @@ export class ResultOverlay {
     if (response.ok && response.detailToken) this.detailToken = response.detailToken;
     if (response.ok && response.diagnostic) this.diagnostic = response.diagnostic;
     if (response.question) this.detailsLoaded = true;
+    this.failure = undefined;
     if (!response.ok) {
       this.directResult = undefined;
       this.probability = undefined;
-      this.expanded = true;
-      this.render(this.failureDetails(response));
+      this.failure = response;
+      this.expanded = false;
+      this.render(this.compact());
       return;
     }
-    if (response.directAnswer) {
+    if (response.directAnswer?.answerLabels.some((label) => label.trim())) {
       this.directResult = response.directAnswer;
       this.probability = undefined;
       this.expanded = false;
       this.render(this.compact());
       return;
     }
-    if (response.probability) this.probability = response.probability;
-    const p = this.probability;
-    if (!p) return;
+    this.directResult = undefined;
+    this.probability = response.probability;
+    if (!this.probability?.options.length) {
+      this.show({ ok: false, code: "EMPTY_RESULT", message: "没有收到可显示的答案，请重试或校正题目。", recoverable: true });
+      return;
+    }
     this.expanded = false;
     this.render(this.compact());
   }
@@ -129,6 +136,7 @@ export class ResultOverlay {
     if (!response.ok) { this.show(response); return; }
     if (response.question) { this.question = response.question; this.detailsLoaded = true; }
     if (response.preview) this.preview = response.preview;
+    this.failure = undefined;
     if (response.directAnswer) this.directResult = response.directAnswer;
     this.detailToken = undefined;
     this.diagnostic = response.diagnostic ?? this.diagnostic;
@@ -138,6 +146,7 @@ export class ResultOverlay {
   explanation(text: string) { const node = this.root.querySelector("#explanation"); if (node) node.textContent = text; }
   explanationChunk(text: string) { const node = this.root.querySelector("#explanation"); if (node) node.textContent += text; }
   private compact() {
+    if (this.failure) return `<div class="answer-compact" aria-label="未能得出答案，查看详情"><strong>&lt;X&gt;</strong></div>`;
     if (this.directResult) {
       const answer = escapeHtml(this.directResult.answerLabels.join("、"));
       if (this.directResult.consistency === "unverified") {
@@ -153,6 +162,7 @@ export class ResultOverlay {
     return `<div class="answer-compact" aria-label="${accessibleLabel}"${uncertainty}><strong>${answer}</strong></div>`;
   }
   private details() {
+    if (this.failure) return this.failureDetails();
     if (this.directResult) return this.directDetails();
     const p = this.probability; if (!p) return "";
     const rows = [...p.options].sort((a, b) => b.probability - a.probability).map((x) => {
@@ -163,7 +173,8 @@ export class ResultOverlay {
     const confidence = p.confidence == null ? `多选项概率相互独立，不合计为 100%${summary.uncertain ? " · 不确定" : ""}` : `整体置信度 ${(p.confidence * 100).toFixed(0)}%${summary.uncertain ? " · 不确定" : ""}`;
     return `<div class="detail-view"><div class="rows">${rows}</div><small>${confidence} · ${escapeHtml(p.model)}</small>${this.warnings()}<div class="actions"><button data-action="edit">校正题目</button><button data-action="direct-answer">普通模型答题</button><button class="primary" data-action="explain">答案解析</button></div><small>普通模型答题只发送已确认的题干、上下文和选项，不上传截图。</small><div id="explanation"></div></div>`;
   }
-  private failureDetails(response: Extract<WorkerResponse, { ok: false }>) {
+  private failureDetails() {
+    const response = this.failure; if (!response) return "";
     if (response.code === "MODEL_TIMEOUT" || /后台请求中断|message.*(?:port|channel).*closed/i.test(response.message)) {
       return `<div class="error" role="alert">${escapeHtml(response.message)}</div><div class="actions"><button class="primary" data-action="retry-request">重试本次识别</button></div>`;
     }
@@ -195,8 +206,8 @@ export class ResultOverlay {
   }
   private render(content: string, loading = false) {
     if (!this.host.isConnected) document.documentElement.append(this.host);
-    const toggle = this.probability || this.directResult
-      ? `<button type="button" class="details-toggle" data-action="toggle-details" aria-label="${this.expanded ? "收起详情" : "查看详情"}" title="${this.expanded ? "收起详情" : "查看详情"}"><span class="chevron" aria-hidden="true"></span></button>`
+    const toggle = this.probability || this.directResult || this.failure
+      ? `<button type="button" class="details-toggle" data-action="toggle-details" aria-expanded="${this.expanded}" aria-label="${this.expanded ? "收起详情" : "查看详情"}" title="${this.expanded ? "收起详情" : "查看详情"}"><span class="chevron" aria-hidden="true"></span></button>`
       : "";
     const palette = this.nearbyPalette();
     const paletteStyle = Object.entries(palette).map(([name, value]) => `--jev-${name}:${value}`).join(";");

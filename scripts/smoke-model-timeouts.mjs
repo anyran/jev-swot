@@ -1,3 +1,4 @@
+import { expandCompactFailure } from "./overlay-smoke.mjs";
 import puppeteer from "puppeteer-core";
 import { access, cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -101,7 +102,7 @@ try {
   await quiz.goto(`${origin}/visual`, { waitUntil: "networkidle0" });
   const beforeTimeout = requests.length;
   await trigger();
-
+  await expandCompactFailure(pageSession);
   await until(async () => (await text()).includes("模型请求超时"), "timeout was not visible");
   await until(async () => closed.includes(beforeTimeout), "timed-out connection was not aborted");
   if (requests.length !== beforeTimeout + 1 || !(await text()).includes("重试本次识别")) throw new Error("Timed-out vision request was silently resent/fell back or has no retry control");

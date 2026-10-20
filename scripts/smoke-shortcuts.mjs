@@ -1,3 +1,4 @@
+import { expandCompactFailure } from "./overlay-smoke.mjs";
 import { isAnswerReview, consistentAnswerReview } from "./answer-review-mock.mjs";
 import puppeteer from "puppeteer-core";
 import { access, cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -119,7 +120,7 @@ try {
   if (!box) throw new Error(`Dragging in an iframe did not draw a selection box: ${JSON.stringify(await quiz.evaluate(()=>({events:window.__pointerEvents,cursor:document.documentElement.style.cursor,hit:document.elementFromPoint(105,105)?.outerHTML,surfaces:[...document.querySelectorAll('[data-jev-swot-root]')].map(e=>({root:e.dataset.jevSwotRoot,rect:e.getBoundingClientRect().toJSON(),style:e.getAttribute('style')}))})))}`);
   await quiz.mouse.up();
   if (await surface()) throw new Error("Selection surface leaked into recognition");
-
+  await expandCompactFailure(session);
   await until(async () => (await text()).includes("允许本次上传"), "dragged screenshot reaches consent");
   if (requests.length !== before) throw new Error("Selection uploaded before consent");
   await click("允许本次上传");

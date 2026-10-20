@@ -1,3 +1,4 @@
+import { expandCompactFailure } from "./overlay-smoke.mjs";
 import { isAnswerReview, consistentAnswerReview } from "./answer-review-mock.mjs";
 import puppeteer from "puppeteer-core";
 import { access, cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -261,7 +262,7 @@ try {
     await questionPage.$eval("#choice-a", (element) => element.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, altKey: true })));
     await questionPage.waitForSelector('[data-jev-swot-root]');
     const pageSession = await questionPage.createCDPSession();
-
+    await expandCompactFailure(pageSession);
     const deadline = Date.now()+60_000;
     while (true) {
       const { nodes: current } = await pageSession.send("Accessibility.getFullAXTree");
@@ -442,7 +443,7 @@ try {
       await lifecyclePage.waitForSelector('[data-jev-swot-root]');
     };
     const awaitConsent = async () => {
-
+      await expandCompactFailure(session);
       const deadline = Date.now()+10_000;
       while (true) {
         const { nodes } = await session.send("Accessibility.getFullAXTree");
@@ -461,7 +462,7 @@ try {
     });
     await new Promise((resolve) => setTimeout(resolve, 500));
     await clickNamed("允许本次上传");
-
+    await expandCompactFailure(session);
     const refreshDeadline = Date.now() + 5000;
     while (true) {
       const { nodes: refreshNodes } = await session.send("Accessibility.getFullAXTree");

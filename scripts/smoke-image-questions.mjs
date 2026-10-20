@@ -1,3 +1,4 @@
+import { expandCompactFailure } from "./overlay-smoke.mjs";
 import { isAnswerReview, consistentAnswerReview } from "./answer-review-mock.mjs";
 import puppeteer from "puppeteer-core";
 import { access, cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -135,7 +136,7 @@ try {
     const before=requests.length,fetches=imageFetches,tabs=(await browser.pages()).length;
     await quiz.evaluate(()=>{window.__scrollEvents=0;window.__bodyBefore=document.body.innerHTML});
     await trigger();
-    await until(async()=>(await text()).includes("允许本次上传"),"screenshot upload consent");
+    await expandCompactFailure(session);await until(async()=>(await text()).includes("允许本次上传"),"screenshot upload consent");
     if(await quiz.$('[data-jev-swot-root="page-results"]')||(await text()).includes("开始整页分析"))throw new Error("Legacy DOM scan/confirmation still present");
     if(requests.length!==before)throw new Error("Screenshot uploaded before consent");
     // Change displayed pixels after capture. Consent must submit the captured
@@ -196,7 +197,7 @@ try {
   const incompleteReference=await options.evaluate(()=>chrome.tabs.captureVisibleTab({format:"png"}));
   const expectedIncomplete=await normalized(Buffer.from(incompleteReference.split(',')[1],"base64"));
   await trigger();
-  await until(async()=>(await text()).includes("允许本次上传"),"incomplete DOM falls back to screenshot");
+  await expandCompactFailure(session);await until(async()=>(await text()).includes("允许本次上传"),"incomplete DOM falls back to screenshot");
   await click("允许本次上传");
   await until(async()=>(await text()).includes("答案 D"),"incomplete DOM screenshot answer");
   const incompleteImages=requests.at(-1).messages[1].content.filter(part=>part.type==="image_url");
@@ -211,7 +212,7 @@ try {
     wrongDraft=true;reviewMode="correct";holdReview=true;
     const before=requests.length,reviewBefore=reviews.length;
     await trigger();
-    if(route==="incomplete"){await until(async()=>(await text()).includes("允许本次上传"),"consent before consistency review");await click("允许本次上传");}
+    if(route==="incomplete"){await expandCompactFailure(session);await until(async()=>(await text()).includes("允许本次上传"),"consent before consistency review");await click("允许本次上传");}
     await until(async()=>heldReviews.length===1,"independent review pending");
     const pending=await text();
     if(pending.includes("答案 C")||pending.includes("答案 D")||pending.includes("Contradictory draft"))throw new Error("Unchecked draft became visible before review finished");
@@ -229,8 +230,8 @@ try {
   await quiz.goto(`http://127.0.0.1:${server.address().port}/incomplete`,{waitUntil:"networkidle0"});await quiz.bringToFront();
   reviewMode="conflict";wrongDraft=false;
   const failedBefore=requests.length,failedReviews=reviews.length;
-  await trigger();await until(async()=>(await text()).includes("允许本次上传"),"unresolved review consent");await click("允许本次上传");
-  await until(async()=>(await text()).includes("需复核"),"unresolved consistency");
+  await trigger();await expandCompactFailure(session);await until(async()=>(await text()).includes("允许本次上传"),"unresolved review consent");await click("允许本次上传");
+  await expandCompactFailure(session);await until(async()=>(await text()).includes("需复核"),"unresolved consistency");
   if(requests.length!==failedBefore+2||reviews.length!==failedReviews+2||(await text()).includes("答案 D"))throw new Error("Unresolved vision answer escaped through OCR or became visible");
   await click("×");
   if(await quiz.$('[data-jev-swot-root]'))throw new Error("Review failure could not be dismissed");
@@ -250,7 +251,7 @@ try {
     reviewMode="unavailable";
     const before=requests.length,reviewBefore=reviews.length;
     await trigger();
-    if(route==="incomplete"){await until(async()=>(await text()).includes("允许本次上传"),"review-outage consent");await click("允许本次上传");}
+    if(route==="incomplete"){await expandCompactFailure(session);await until(async()=>(await text()).includes("允许本次上传"),"review-outage consent");await click("允许本次上传");}
     await until(async()=>(await text()).includes("未完成复核"),"marked reference after review outage");
     if(!(await text()).includes("参考答案 D")||(await text()).includes("重新判断"))throw new Error("Review outage hid the reference or opened the correction editor");
     if(requests.length!==before+1||reviews.length!==reviewBefore+1)throw new Error("Review outage unnecessarily retried/reconsidered");
@@ -262,7 +263,7 @@ try {
   reviewMode="consistent";
   const origin=`http://127.0.0.1:${server.address().port}`;
   await quiz.goto(`${origin}/viewer`,{waitUntil:"networkidle0"});await trigger();
-  await until(async()=>(await text()).includes("允许本次上传"),"remember site consent");
+  await expandCompactFailure(session);await until(async()=>(await text()).includes("允许本次上传"),"remember site consent");
   await click("当前网站后续都允许");await click("允许本次上传");
   await until(async()=>(await text()).includes("答案 D"),"remembered site answer");
   const grants=await options.evaluate(async()=>(await chrome.storage.local.get("visionUploadOrigins")).visionUploadOrigins);
@@ -271,7 +272,7 @@ try {
   await until(async()=>(await text()).includes("答案 D"),"direct screenshot answer on authorized site");
   if((await text()).includes("允许本次上传"))throw new Error("Authorized website was prompted again");
   await quiz.goto(`http://localhost:${server.address().port}/viewer`,{waitUntil:"networkidle0"});await trigger();
-  await until(async()=>(await text()).includes("允许本次上传"),"other website still requires consent");
+  await expandCompactFailure(session);await until(async()=>(await text()).includes("允许本次上传"),"other website still requires consent");
   await options.evaluate(async origin=>chrome.runtime.sendMessage({type:"REVOKE_VISION_SITE",origin}),origin);
   const revoked=await options.evaluate(async()=>(await chrome.storage.local.get("visionUploadOrigins")).visionUploadOrigins);
   if(revoked?.length)throw new Error("Website consent was not revoked");

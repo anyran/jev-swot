@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { overlayPaletteForLuminance, ResultOverlay, summarizeAnswer } from "./overlay";
-import type { ExtractedQuestion, ProbabilityResult } from "../shared/types";
+import type { ExtractedQuestion, ProbabilityResult, WorkerResponse } from "../shared/types";
 
 const question: ExtractedQuestion = {
   source: "dom",
@@ -13,6 +13,7 @@ const question: ExtractedQuestion = {
 };
 function shadow(overlay: ResultOverlay): ShadowRoot { return (overlay as unknown as { root: ShadowRoot }).root; }
 function close(overlay: ResultOverlay) { shadow(overlay).querySelector<HTMLElement>('[data-action="close"]')?.click(); }
+function toggleDetails(overlay: ResultOverlay) { shadow(overlay).querySelector<HTMLElement>('[data-action="toggle-details"]')!.click(); }
 
 describe("compact answer summary", () => {
   it("shows a model timeout and retries only on click with the original capture and consent", () => {
@@ -20,6 +21,10 @@ describe("compact answer summary", () => {
     const overlay = new ResultOverlay(retry, vi.fn(), vi.fn(), vi.fn());
     overlay.loading(question, true, "allow");
     overlay.show({ ok: false, code: "MODEL_TIMEOUT", message: "模型请求超时（等待上限 180 秒）。", recoverable: true, question: { ...question } });
+    expect(shadow(overlay).querySelector(".answer-compact")?.textContent).toBe("<X>");
+    expect(shadow(overlay).querySelector('[role="alert"]')).toBeNull();
+    expect(shadow(overlay).querySelector('[data-action="retry-request"]')).toBeNull();
+    toggleDetails(overlay);
     expect(shadow(overlay).querySelector('[role="alert"]')?.textContent).toContain("180 秒");
     expect(shadow(overlay).querySelector(".spinner")).toBeNull();
     expect(shadow(overlay).querySelector(".editor")).toBeNull();
@@ -36,6 +41,7 @@ describe("compact answer summary", () => {
     overlay.show({ ok: true, detailToken: "same-capture", directAnswer: { answerOptionIds: [], answerLabels: ["B"], explanation: "参考解析", knowledgePoints: [], uncertainty: "低", model: "test" } });
     overlay.detailsLoading();
     overlay.showDetails({ ok: false, code: "MODEL_TIMEOUT", message: "模型请求超时。", recoverable: true });
+    toggleDetails(overlay);
     shadow(overlay).querySelector<HTMLElement>('[data-action="retry-request"]')!.click();
     expect(details).toHaveBeenCalledWith("same-capture");
     expect(retry).not.toHaveBeenCalled();
@@ -57,10 +63,51 @@ describe("compact answer summary", () => {
     overlay.loading(question);
     overlay.show({ ok: true, directAnswer: { answerOptionIds: ["option_2"], answerLabels: ["B"], explanation: "4 是偶数。", knowledgePoints: [], uncertainty: "较低", model: "test" } });
     overlay.showDetails({ ok: false, code: "DETAILS_FAILED", message: "需复核：选项无法对应。", recoverable: true });
-    expect(shadow(overlay).textContent).toContain("需复核");
-    expect(shadow(overlay).querySelector(".answer-compact")).toBeNull();
+    expect(shadow(overlay).textContent).not.toContain("需复核");
+    expect(shadow(overlay).querySelector(".answer-compact")?.textContent).toBe("<X>");
     expect((overlay as unknown as { directResult?: unknown }).directResult).toBeUndefined();
+    toggleDetails(overlay);
     expect(shadow(overlay).textContent).toContain("需复核：选项无法对应。");
+    close(overlay);
+  });
+  it.each(["STRUCTURE_REVIEW_REQUIRED", "CAPTURE_FAILED", "DIRECT_ANSWER_FAILED", "UNEXPECTED", "EXTENSION_CONTEXT_INVALIDATED", "VISION_CONSENT_REQUIRED"])("keeps %s compact until explicitly expanded, and can collapse again", (code) => {
+    const retry = vi.fn(), direct = vi.fn(), loadDetails = vi.fn();
+    const overlay = new ResultOverlay(retry, vi.fn(), direct, vi.fn(), loadDetails);
+    overlay.show({ ok: false, code, message: "错误详情 <script>test</script>", recoverable: true, question });
+    expect(shadow(overlay).querySelector("section")?.className).toBe("compact");
+    expect(shadow(overlay).querySelector("main")?.textContent).toBe("<X>");
+    expect(shadow(overlay).querySelector(".error, .editor, .remember-site")).toBeNull();
+    expect(shadow(overlay).textContent).not.toContain("错误详情");
+    toggleDetails(overlay);
+    expect(shadow(overlay).querySelector("section")?.className).toBe("expanded");
+    expect(shadow(overlay).querySelector(".error")?.textContent).toBe("错误详情 <script>test</script>");
+    expect(shadow(overlay).querySelector("script")).toBeNull();
+    expect(shadow(overlay).querySelector('[data-action="toggle-details"]')?.getAttribute("aria-expanded")).toBe("true");
+    expect(loadDetails).not.toHaveBeenCalled();
+    expect(retry).not.toHaveBeenCalled();
+    expect(direct).not.toHaveBeenCalled();
+    toggleDetails(overlay);
+    expect(shadow(overlay).querySelector("main")?.textContent).toBe("<X>");
+    expect(shadow(overlay).querySelector(".error, .editor")).toBeNull();
+    close(overlay);
+    expect(shadow(overlay).host.isConnected).toBe(false);
+  });
+  it.each<WorkerResponse>([
+    { ok: true },
+    { ok: true, probability: { mode: "single-distribution", options: [], model: "empty" } },
+    { ok: true, directAnswer: { answerOptionIds: [], answerLabels: [], explanation: "没有答案", knowledgePoints: [], uncertainty: "", model: "empty" } }
+  ])("replaces stale answers with X when no answer is returned: %j", (response) => {
+    const overlay = new ResultOverlay(vi.fn(), vi.fn(), vi.fn(), vi.fn());
+    const success: WorkerResponse = { ok: true, question, probability: { mode: "single-distribution", options: [{ id: "option_2", label: "B", probability: 1 }], model: "test" } };
+    overlay.show(success);
+    overlay.show(response);
+    expect(shadow(overlay).querySelector(".answer-compact")?.textContent).toBe("<X>");
+    toggleDetails(overlay);
+    expect(shadow(overlay).querySelector(".error")?.textContent).toContain("没有收到可显示的答案");
+    overlay.show(success);
+    expect(shadow(overlay).querySelector(".answer-compact")?.textContent).toBe("B");
+    toggleDetails(overlay);
+    expect(shadow(overlay).querySelector(".error")).toBeNull();
     close(overlay);
   });
   it("shows only a spinner and cancel icon throughout recognition and removes them on cancel", () => {
@@ -238,6 +285,7 @@ describe("compact answer summary", () => {
   it("keeps an unknown question type unknown until the user chooses one", () => {
     const overlay = new ResultOverlay(vi.fn(), vi.fn(), vi.fn(), vi.fn());
     overlay.show({ ok: false, code: "STRUCTURE_REVIEW_REQUIRED", message: "请校正", recoverable: true, question: { ...question, questionType: "unknown" } });
+    toggleDetails(overlay);
     const select = shadow(overlay).querySelector<HTMLSelectElement>("#type");
     expect(select?.value).toBe("unknown");
     close(overlay);
@@ -249,17 +297,20 @@ describe("compact answer summary", () => {
     overlay.loading(question, true);
     overlay.show({ ok: false, code: "VISION_CONSENT_REQUIRED", message: "允许上传？", recoverable: true });
     expect(retry).not.toHaveBeenCalled();
+    toggleDetails(overlay);
     shadow(overlay).querySelector<HTMLElement>('[data-action="allow-vision"]')?.click();
     expect(retry).toHaveBeenCalledWith(question, "allow", true, false);
 
     overlay.loading(question, true);
     overlay.show({ ok: false, code: "VISION_CONSENT_REQUIRED", message: "允许上传？", recoverable: true });
+    toggleDetails(overlay);
     shadow(overlay).querySelector<HTMLInputElement>("[data-remember-site]")!.checked = true;
     shadow(overlay).querySelector<HTMLElement>('[data-action="allow-vision"]')?.click();
     expect(retry).toHaveBeenLastCalledWith(question, "allow", true, true);
 
     overlay.loading(question, true);
     overlay.show({ ok: false, code: "VISION_CONSENT_REQUIRED", message: "允许上传？", recoverable: true });
+    toggleDetails(overlay);
     shadow(overlay).querySelector<HTMLElement>('[data-action="local-only"]')?.click();
     expect(retry).toHaveBeenLastCalledWith(question, "deny", true);
     close(overlay);
