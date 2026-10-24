@@ -374,3 +374,51 @@ describe("compact answer summary", () => {
     close(overlay);
   });
 });
+
+
+describe("correction draft persistence", () => {
+  it("keeps fields, caret and scroll through collapse, progress, and a failure; resets for a new question", () => {
+    const retry = vi.fn();
+    const overlay = new ResultOverlay(retry, vi.fn(), vi.fn(), vi.fn());
+    const failure: WorkerResponse = { ok: false, code: "OCR_FAILED", message: "请校正", recoverable: true };
+    overlay.loading(question); overlay.show(failure); toggleDetails(overlay);
+    shadow(overlay).querySelector<HTMLElement>('[data-action="edit"]')?.click();
+    const stem = shadow(overlay).querySelector<HTMLTextAreaElement>("#stem")!;
+    stem.value = "未提交的题干"; stem.focus(); stem.setSelectionRange(2, 4, "backward"); stem.scrollTop = 25;
+    shadow(overlay).querySelector<HTMLTextAreaElement>("#context")!.value = "草稿上下文";
+    shadow(overlay).querySelector<HTMLSelectElement>("#type")!.value = "multiple";
+    shadow(overlay).querySelector<HTMLElement>("section")!.scrollTop = 180;
+    toggleDetails(overlay); toggleDetails(overlay);
+    let restored = shadow(overlay).querySelector<HTMLTextAreaElement>("#stem")!;
+    expect(restored.value).toBe("未提交的题干");
+    expect([restored.selectionStart, restored.selectionEnd, restored.selectionDirection, restored.scrollTop]).toEqual([2, 4, "backward", 25]);
+    expect(shadow(overlay).querySelector<HTMLElement>("section")!.scrollTop).toBe(180);
+    overlay.progress("更新状态"); overlay.show(failure); toggleDetails(overlay);
+    restored = shadow(overlay).querySelector<HTMLTextAreaElement>("#stem")!;
+    expect(restored.value).toBe("未提交的题干");
+    shadow(overlay).querySelector<HTMLElement>('[data-action="retry"]')!.click();
+    expect(retry.mock.calls[0][0]).toMatchObject({ stem: "未提交的题干", context: "草稿上下文", questionType: "multiple" });
+    overlay.loading({ ...question, stem: "另一道题" }); overlay.show(failure); toggleDetails(overlay);
+    expect(shadow(overlay).querySelector<HTMLTextAreaElement>("#stem")!.value).toBe("另一道题");
+    close(overlay);
+  });
+  it("highlights each evidenced OCR box rather than the gap between wrapped lines", () => {
+    const overlay = new ResultOverlay(vi.fn(), vi.fn(), vi.fn(), vi.fn());
+    const rects = [{ x: 10, y: 30, width: 70, height: 10 }, { x: 10, y: 60, width: 80, height: 10 }];
+    overlay.loading({ ...question, options: [{ ...question.options[0], sourceRects: rects }] });
+    (overlay as unknown as { highlightOption(id: string): void }).highlightOption("option_1");
+    const markers = [...document.querySelectorAll<HTMLElement>('[data-jev-swot-root="highlight"]')];
+    expect(markers.map(node => [node.style.top, node.style.height])).toEqual([["30px", "10px"], ["60px", "10px"]]);
+    markers.forEach(node => node.remove()); overlay.dismiss();
+  });
+});
+
+
+it("clips multiline highlights to the question's original internal scroll viewport", () => {
+  const overlay = new ResultOverlay(vi.fn(), vi.fn(), vi.fn(), vi.fn());
+  overlay.loading({ ...question, sourceClipRect: { x: 10, y: 100, width: 100, height: 200 }, options: [{ ...question.options[0], sourceRects: [{ x: 20, y: 280, width: 50, height: 40 }, { x: 20, y: 400, width: 50, height: 20 }] }] });
+  (overlay as unknown as { highlightOption(id: string): void }).highlightOption("option_1");
+  const markers = [...document.querySelectorAll<HTMLElement>('[data-jev-swot-root="highlight"]')];
+  expect(markers).toHaveLength(1); expect(markers[0].style.top).toBe("280px"); expect(markers[0].style.height).toBe("20px");
+  markers.forEach(node => node.remove()); overlay.dismiss();
+});

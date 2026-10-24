@@ -1,6 +1,6 @@
 import type { StructuredQuestionResult } from "./llm";
 import { fallbackOptionLabel, groupOcrBoxes, parseOptionLine, parseQuestionText, splitOptionLines, stableOptionId, stripExcludedText, type OcrLine } from "./question";
-import type { ExtractedQuestion, OcrTextBox } from "../shared/types";
+import type { DOMRectLike, ExtractedQuestion, OcrTextBox } from "../shared/types";
 
 type StructuredOption = { id?: string; label?: unknown; text?: unknown; confidence?: unknown };
 type StructuredWithEvidence = Omit<Partial<ExtractedQuestion>, "options"> & {
@@ -23,7 +23,7 @@ type BoundaryEvidence = {
  * question boundary.  For local OCR, the model is only trusted to classify
  * OCR rows; the final stem/options are rebuilt from those rows below.
  */
-export function normalizeParsed(parsed: StructuredWithEvidence, base: ExtractedQuestion, source: "vision" | "local-ocr", confidence: number, ocrBoxes: OcrTextBox[] = []): ExtractedQuestion {
+export function normalizeParsed(parsed: StructuredWithEvidence, base: ExtractedQuestion, source: "vision" | "local-ocr", confidence: number, ocrBoxes: OcrTextBox[] = [], imageSize?: { width: number; height: number }): ExtractedQuestion {
   const evidence = source === "local-ocr" ? getBoundaryEvidence(parsed, ocrBoxes) : undefined;
   const useModelStructure = source !== "local-ocr" || !!evidence;
   const modelSuppliedOptions = Array.isArray(parsed.options);
@@ -40,7 +40,10 @@ export function normalizeParsed(parsed: StructuredWithEvidence, base: ExtractedQ
     id: stableOptionId(index),
     label: typeof option.label === "string" && option.label.trim() ? option.label.trim().toUpperCase() : fallbackOptionLabel(index),
     text: option.text.trim(),
-    confidence: "confidence" in option && typeof option.confidence === "number" ? option.confidence : undefined
+    confidence: "confidence" in option && typeof option.confidence === "number" ? option.confidence : undefined,
+    ...(imageSize && "rects" in option && Array.isArray(option.rects) ? {
+      sourceRects: (option.rects as DOMRectLike[]).map(rect => ({ x: base.sourceRect.x + rect.x * base.sourceRect.width / imageSize.width, y: base.sourceRect.y + rect.y * base.sourceRect.height / imageSize.height, width: rect.width * base.sourceRect.width / imageSize.width, height: rect.height * base.sourceRect.height / imageSize.height }))
+    } : {})
   }));
   const visualDependency = parsed.visualDependency === true || base.visualDependency === true;
   const visualDependencyReason = typeof parsed.visualDependencyReason === "string" ? stripExcludedText(parsed.visualDependencyReason, parsed.ignoredText) || base.visualDependencyReason : base.visualDependencyReason;
@@ -93,7 +96,7 @@ function getBoundaryEvidence(parsed: StructuredWithEvidence, boxes: OcrTextBox[]
  * model can still remove result text through ignoredText and classify rows,
  * but it cannot move an option into the stem by rewriting JSON.
  */
-function rebuildFromOcrEvidence(parsed: StructuredWithEvidence, evidence: BoundaryEvidence): { stem: string; options: Array<{ label: string; text: string }> } {
+function rebuildFromOcrEvidence(parsed: StructuredWithEvidence, evidence: BoundaryEvidence): { stem: string; options: Array<{ label: string; text: string; rects: DOMRectLike[]; confidence: number }> } {
   const lineById = new Map(evidence.lines.map((line) => [line.id, line]));
   const ignoredText = parsed.ignoredText;
   const stem = evidence.stemLineIds
@@ -101,7 +104,7 @@ function rebuildFromOcrEvidence(parsed: StructuredWithEvidence, evidence: Bounda
     .filter(Boolean)
     .join("\n")
     .trim();
-  const options: Array<{ label: string; text: string }> = [];
+  const options: Array<{ label: string; text: string; rects: DOMRectLike[]; confidence: number }> = [];
   const occurrences = new Map<string, number>();
   for (let index = 0; index < evidence.optionLineIds.length; index++) {
     const lineId = evidence.optionLineIds[index];
@@ -121,15 +124,34 @@ function rebuildFromOcrEvidence(parsed: StructuredWithEvidence, evidence: Bounda
     // A line can wrap an option over one or more unclassified OCR rows.  Add
     // only rows between this option and the next option; never pull in an
     // ignored/result or stem row.
-    const currentLineIndex = evidence.lines.findIndex((candidate) => candidate.id === lineId);
-    const nextLineId = evidence.optionLineIds[index + 1];
-    const nextLineIndex = nextLineId === lineId ? currentLineIndex : evidence.lines.findIndex((candidate) => candidate.id === nextLineId);
-    if (nextLineId !== lineId && currentLineIndex >= 0 && nextLineIndex > currentLineIndex) {
-      const assigned = new Set([...evidence.stemLineIds, ...evidence.optionLineIds, ...evidence.ignoredLineIds]);
-      const continuation = evidence.lines.slice(currentLineIndex + 1, nextLineIndex).filter((candidate) => !assigned.has(candidate.id)).map((candidate) => stripExcludedText(candidate.text, ignoredText)).filter(Boolean);
-      if (continuation.length) text = [text, ...continuation].filter(Boolean).join(" ").trim();
+    const selected: OcrLine[] = [];
+    const rects: DOMRectLike[] = [];
+    if (sourceText === line.text) {
+      if (!sharedRow) { selected.push(line); rects.push(...line.boxes); }
+      else {
+        // A single OCR box containing several choices cannot safely be split
+        // into pixel regions. Only highlight whole boxes with unambiguous labels.
+        const normalized = (text: string) => text.replace(/\s+/g, "");
+        const start = line.boxes.findIndex(box => new RegExp(`^\\s*${label}[.．、)）:]`).test(box.text));
+        const end = line.boxes.findIndex((box, i) => i > start && /^\s*(?:[A-Z]|\d{1,3})[.．、)）:]/i.test(box.text));
+        const span = start < 0 ? [] : line.boxes.slice(start, end < 0 ? undefined : end);
+        if (normalized(span.map(box => box.text).join("")) === normalized(segment)) rects.push(...span);
+      }
     }
-    if (text.trim()) options.push({ label, text: text.trim() });
+    const currentLineIndex = evidence.lines.findIndex(candidate => candidate.id === lineId);
+    const nextLineId = evidence.optionLineIds[index + 1];
+    const nextLineIndex = evidence.lines.findIndex(candidate => candidate.id === nextLineId);
+    if (!sharedRow && currentLineIndex >= 0 && (nextLineIndex > currentLineIndex || !nextLineId)) {
+      const assigned = new Set([...evidence.stemLineIds, ...evidence.optionLineIds, ...evidence.ignoredLineIds]);
+      for (const row of evidence.lines.slice(currentLineIndex + 1, nextLineIndex < 0 ? undefined : nextLineIndex)) {
+        if (assigned.has(row.id)) break;
+        const continuation = stripExcludedText(row.text, ignoredText);
+        if (!continuation) break;
+        text = [text, continuation].filter(Boolean).join(" ").trim();
+        if (continuation === row.text) { selected.push(row); rects.push(...row.boxes); }
+      }
+    }
+    if (text.trim()) options.push({ label, text: text.trim(), rects, confidence: selected.length ? selected.reduce((sum, row) => sum + row.confidence, 0) / selected.length : line.confidence });
   }
   return { stem, options };
 }

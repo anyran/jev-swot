@@ -99,3 +99,17 @@ describe("recognition normalization", () => {
     expect(parsed.warnings).toContain("STRUCTURE_REVIEW_REQUIRED");
   });
 });
+
+
+it("maps multiline evidence, including the last option, into source coordinates without result rows", () => {
+  const boxes = ["请选择代码", "A. first()", "second()", "B. third()", "fourth()", "正确答案：A", "解析内容"].map((text, i) => ({ x: 10, y: i * 20, width: 100, height: 12, text, confidence: .9 }));
+  const result = normalizeParsed({ stem: "", options: [{ text: "wrong" }, { text: "wrong" }], stemLineIds: ["line_1"], optionLineIds: ["line_2", "line_4"], ignoredLineIds: ["line_6"] }, { ...base, sourceRect: { x: 100, y: 200, width: 400, height: 600 } }, "local-ocr", .9, boxes, { width: 200, height: 300 });
+  expect(result.options.map(option => option.text)).toEqual(["first() second()", "third() fourth()"]);
+  expect(result.options.map(option => option.sourceRects?.map(rect => rect.y))).toEqual([[240, 280], [320, 360]]);
+  expect(result.options[0].sourceRects?.[0]).toEqual({ x: 120, y: 240, width: 200, height: 24 });
+});
+it("does not guess a subregion of a shared OCR box for horizontal options", () => {
+  const boxes = ["选择数字", "A. 甲 B. 乙"].map((text, i) => ({ x: 0, y: i * 20, width: 200, height: 12, text, confidence: .9 }));
+  const result = normalizeParsed({ options: [{ text: "甲" }, { text: "乙" }], stemLineIds: ["line_1"], optionLineIds: ["line_2", "line_2"], ignoredLineIds: [] }, base, "local-ocr", .9, boxes, { width: 320, height: 180 });
+  expect(result.options.map(option => option.sourceRects)).toEqual([[], []]);
+});

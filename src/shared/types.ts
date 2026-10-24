@@ -17,7 +17,7 @@ export interface ScrollCapturePiece { imageDataUrl: string; sourceRect: DOMRectL
 
 export interface OcrTextBox extends DOMRectLike { text: string; confidence: number }
 export interface RecognitionPreview { imageDataUrl: string; width: number; height: number; boxes: OcrTextBox[]; excludedText?: string }
-export interface QuestionOption { id: string; label: string; text: string; confidence?: number; sourceRect?: DOMRectLike }
+export interface QuestionOption { id: string; label: string; text: string; confidence?: number; sourceRect?: DOMRectLike; sourceRects?: DOMRectLike[] }
 export interface ExtractedQuestion {
   source: QuestionSource;
   questionType: QuestionType;
@@ -26,6 +26,7 @@ export interface ExtractedQuestion {
   context?: string;
   sourceRect: DOMRectLike;
   coordinateSpace?: "document";
+  sourceClipRect?: DOMRectLike;
   recognitionConfidence: number;
   warnings: RecognitionWarning[];
   visualDependency?: boolean;

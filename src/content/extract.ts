@@ -6,12 +6,36 @@ const VISUAL_CUE = /(?:如图|下图|图中|曲线|折线|柱状|散点|阴影|�
 
 const MULTIPLE_CUE = /(?:多选|可多选|选择所有|所有正确|select all|multiple choice)/i;
 const SINGLE_CUE = /(?:单选|只能选择一项|判断题|single choice|true or false)/i;
+function readCache(observer?: MutationObserver) {
+  return { styles: new WeakMap<Element, CSSStyleDeclaration>(), rects: new WeakMap<Element, DOMRect>(), excluded: new WeakMap<Element, boolean>(), queries: new WeakMap<Element, Map<string, Element[]>>(), hosts: new WeakMap<Element | ShadowRoot, Element[]>(), texts: new WeakMap<Element, Text[]>(), values: new WeakMap<Element, string>(), observer };
+}
+let reads: ReturnType<typeof readCache> | undefined;
+function inReadCache<T>(cache: ReturnType<typeof readCache>, action: () => T): T {
+  const previous = reads; reads = cache;
+  try { return action(); } finally { reads = previous; }
+}
+function styleOf(element: Element) {
+  const cached = reads?.styles.get(element); if (cached) return cached;
+  const result = getComputedStyle(element); reads?.styles.set(element, result); return result;
+}
+function boundsOf(element: Element) {
+  const cached = reads?.rects.get(element); if (cached) return cached;
+  const result = element.getBoundingClientRect(); reads?.rects.set(element, result); return result;
+}
+function shadowHosts(container: Element | ShadowRoot) {
+  const cached = reads?.hosts.get(container); if (cached) return cached;
+  const nodes = [...container.querySelectorAll<Element>("*")];
+  if (container instanceof Element) nodes.unshift(container);
+  const hosts = nodes.filter(node => node.shadowRoot);
+  for (const host of hosts) reads?.observer?.observe(host.shadowRoot!, { subtree: true, childList: true, characterData: true, attributes: true });
+  reads?.hosts.set(container, hosts); return hosts;
+}
 function visible(element: Element): boolean {
-  const style = getComputedStyle(element);
-  const rect = element.getBoundingClientRect();
+  const style = styleOf(element);
+  const rect = boundsOf(element);
   return style.display !== "none" && style.visibility !== "hidden" && style.visibility !== "collapse" && style.opacity !== "0" && rect.width > 0 && rect.height > 0;
 }
-function rectOf(element: Element) { const r = element.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; }
+function rectOf(element: Element) { const r = boundsOf(element); return { x: r.x, y: r.y, width: r.width, height: r.height }; }
 function composedParent(element: Element): Element | null {
   if (element.parentElement) return element.parentElement;
   const root = element.getRootNode();
@@ -27,38 +51,46 @@ function composedContains(ancestor: Element, node: Element): boolean {
   return false;
 }
 function isExcluded(element: Element): boolean {
+  const path: Element[] = [];
+  let excluded = false;
   for (let current: Element | null = element; current; current = composedParent(current)) {
-    if (current.matches(EXCLUDED)) return true;
+    const cached = reads?.excluded.get(current);
+    if (cached !== undefined) { excluded = cached; break; }
+    path.push(current);
+    if (current.matches(EXCLUDED)) { excluded = true; break; }
   }
-  return false;
+  for (const node of path) reads?.excluded.set(node, excluded);
+  return excluded;
 }
 function queryComposedAll<T extends Element>(root: Element, selector: string): T[] {
+  const cached = reads?.queries.get(root)?.get(selector); if (cached) return cached as T[];
   const results = new Set<Element>();
   const visit = (container: Element | ShadowRoot) => {
     container.querySelectorAll(selector).forEach((element) => results.add(element));
-    const hosts = [...container.querySelectorAll<Element>("*")];
-    if (container instanceof Element) hosts.unshift(container);
-    for (const host of hosts) if (host.shadowRoot) visit(host.shadowRoot);
+    for (const host of shadowHosts(container)) visit(host.shadowRoot!);
   };
   visit(root);
-  return [...results] as T[];
+  const result = [...results];
+  if (reads && !reads.queries.has(root)) reads.queries.set(root, new Map());
+  reads?.queries.get(root)?.set(selector, result);
+  return result as T[];
 }
 function textNodesIncludingOpenShadowRoots(root: Element): Text[] {
+  const cached = reads?.texts.get(root); if (cached) return cached;
   const results: Text[] = [];
   const visit = (container: Element | ShadowRoot) => {
     const walker = container.ownerDocument.createTreeWalker(container, NodeFilter.SHOW_TEXT);
     let node: Node | null;
     while ((node = walker.nextNode())) if (node instanceof Text) results.push(node);
-    const hosts = [...container.querySelectorAll<Element>("*")];
-    if (container instanceof Element) hosts.unshift(container);
-    for (const host of hosts) if (host.shadowRoot) visit(host.shadowRoot);
+    for (const host of shadowHosts(container)) visit(host.shadowRoot!);
   };
   visit(root);
+  reads?.texts.set(root, results);
   return results;
 }
 function isScrollable(element: Element): element is HTMLElement {
   if (!(element instanceof HTMLElement)) return false;
-  const style = getComputedStyle(element);
+  const style = styleOf(element);
   const vertical = /^(auto|scroll|overlay)$/.test(style.overflowY) && element.scrollHeight > element.clientHeight;
   const horizontal = /^(auto|scroll|overlay)$/.test(style.overflowX) && element.scrollWidth > element.clientWidth;
   return vertical || horizontal;
@@ -82,7 +114,7 @@ function isOptionNode(node: Element): boolean {
 }
 function intersects(element: Element, clip?: { x: number; y: number; width: number; height: number }): boolean {
   if (!clip) return true;
-  const rect = element.getBoundingClientRect();
+  const rect = boundsOf(element);
   const right = Number.isFinite(rect.right) ? rect.right : rect.x + rect.width;
   const bottom = Number.isFinite(rect.bottom) ? rect.bottom : rect.y + rect.height;
   return right > clip.x && rect.x < clip.x + clip.width && bottom > clip.y && rect.y < clip.y + clip.height;
@@ -108,6 +140,7 @@ function textIntersects(node: Node, clip?: { x: number; y: number; width: number
 }
 
 function visibleText(element: Element, clip?: { x: number; y: number; width: number; height: number }): string {
+  const cached = !clip ? reads?.values.get(element) : undefined; if (cached !== undefined) return cached;
   const pieces: string[] = [];
   const debugNodes = textNodesIncludingOpenShadowRoots(element);
   for (const node of debugNodes) {
@@ -115,7 +148,7 @@ function visibleText(element: Element, clip?: { x: number; y: number; width: num
     if (!parent || isExcluded(parent) || !visible(parent) || !textIntersects(node, clip)) continue;
     const value = node.textContent?.trim(); if (value) pieces.push(value);
   }
-  if (pieces.length) return cleanText(pieces.join("\n"));
+  if (pieces.length) { const value = cleanText(pieces.join("\n")); if (!clip) reads?.values.set(element, value); return value; }
   if (clip && !intersects(element, clip)) return "";
   return cleanText(element.getAttribute("aria-label") || element.getAttribute("title") || "");
 }
@@ -141,7 +174,7 @@ export function findQuestionContainer(start: Element): Element {
     const lists = queryComposedAll(current, "li,label").length;
     const semanticOptions = queryComposedAll(current, "[role=radio],[role=checkbox],[role=option],tr").length;
     const images = queryComposedAll(current, "img,canvas,svg").length;
-    const rect = current.getBoundingClientRect();
+    const rect = boundsOf(current);
     const oversize = current === document.body || current === document.documentElement || (images === 0 && rect.height > innerHeight * 1.8) || rect.width > innerWidth * 1.2 || text.length > 5000 ? 100 : 0;
     // Prefer the nearest self-contained question group.  A page with several
     // questions should not win merely because its aggregate option count is
@@ -179,7 +212,7 @@ function visualsWithin(element: Element, clip?: { x: number; y: number; width: n
 }
 function hasSubstantialVisual(element: Element): boolean {
   return visualsWithin(element).some((image) => {
-    const rect = image.getBoundingClientRect();
+    const rect = boundsOf(image);
     return rect.width >= 160 && rect.height >= 80;
   });
 }
@@ -191,8 +224,11 @@ function isPageQuestionCandidate(element: Element, question: ExtractedQuestion):
   if (/(?:option|choice)/i.test(name) && !question.stem.trim()) return false;
   if (/(?:answer|stem|title)/i.test(name) && question.options.length < 2) return false;
   if (question.options.length >= 2 && (question.stem.trim() || visualsWithin(element).length)) return true;
-  if (!hasSubstantialVisual(element)) return false;
   const explicit = element.matches("[data-question],[data-question-id],[data-testid*='question' i],[class*='question' i],[id*='question' i],[class*='problem' i],[id*='problem' i],[role='radiogroup'],fieldset");
+  if (!hasSubstantialVisual(element)) {
+    const rect = boundsOf(element);
+    return explicit && question.warnings.includes("VISION_MODEL_REQUIRED") && rect.width >= 160 && rect.height >= 80;
+  }
   return explicit || (!question.stem.trim() && question.options.length === 0);
 }
 
@@ -203,27 +239,62 @@ function isPageQuestionCandidate(element: Element, question: ExtractedQuestion):
  * questions is never flattened into one probability distribution.
  */
 export function extractPageQuestions(root: Element = document.body, scrollOffset = { x: 0, y: 0 }): PageQuestionCandidate[] {
+  return inReadCache(readCache(), () => {
+    const scan = pageQuestions(root, scrollOffset);
+    let step = scan.next(); while (!step.done) step = scan.next();
+    return step.value;
+  });
+}
+
+/** Per-scan caches never survive a scan or a DOM mutation. Yield between roots
+ * so input, cancellation, and paint can run while scanning a large document. */
+export async function extractPageQuestionsAsync(root: Element = document.body, signal?: AbortSignal): Promise<PageQuestionCandidate[]> {
+  let cache: ReturnType<typeof readCache>;
+  const observer = new MutationObserver(() => { cache = readCache(observer); });
+  cache = readCache(observer);
+  observer.observe(root, { subtree: true, childList: true, characterData: true, attributes: true });
+  const scan = pageQuestions(root, { x: 0, y: 0 });
+  try {
+    let sliceStart = performance.now();
+    for (;;) {
+      if (signal?.aborted) throw new DOMException("已取消页面扫描。", "AbortError");
+      const step = inReadCache(cache, () => scan.next());
+      if (step.done) return step.value;
+      if (performance.now() - sliceStart >= 6) { await new Promise<void>(resolve => setTimeout(resolve, 0)); sliceStart = performance.now(); }
+    }
+  } finally { observer.disconnect(); }
+}
+
+function* pageQuestions(root: Element, scrollOffset: { x: number; y: number }): Generator<void, PageQuestionCandidate[]> {
   const candidates = new Set<Element>();
   if (root.matches(PAGE_QUESTION_SELECTORS)) candidates.add(root);
   queryComposedAll(root, PAGE_QUESTION_SELECTORS).forEach((element) => candidates.add(element));
-  queryComposedAll(root, PAGE_OPTION_SELECTORS).forEach((anchor) => {
-    if (!visible(anchor) || isExcluded(anchor)) return;
+  for (const anchor of queryComposedAll(root, PAGE_OPTION_SELECTORS)) {
+    if (!visible(anchor) || isExcluded(anchor)) continue;
     const questionRoot = findQuestionContainer(anchor);
-    if (questionRoot !== root && !composedContains(root, questionRoot)) return;
+    if (questionRoot !== root && !composedContains(root, questionRoot)) continue;
     candidates.add(questionRoot);
-  });
-
-  const extracted = [...candidates]
-    .filter((element) => !isExcluded(element) && visible(element))
-    .map((element) => ({ element, question: extractFromElement(element) }))
-    .filter(({ element, question }) => isPageQuestionCandidate(element, question));
-
-  const roots = extracted.filter((candidate) => !extracted.some((other) => {
-    if (other.element === candidate.element) return false;
-    // A group with image options wins over a nested image-only stem wrapper.
-    if (candidate.question.options.length < 2 && other.question.options.length >= 2 && composedContains(other.element, candidate.element)) return true;
-    return composedContains(candidate.element, other.element) && (candidate.question.options.length < 2 || other.question.options.length >= 2);
-  }));
+    yield;
+  }
+  const extracted: PageQuestionCandidate[] = [];
+  for (const element of candidates) {
+    if (!isExcluded(element) && visible(element)) {
+      const question = extractFromElement(element);
+      if (isPageQuestionCandidate(element, question)) extracted.push({ element, question });
+    }
+    yield;
+  }
+  const byElement = new Map(extracted.map(candidate => [candidate.element, candidate]));
+  const removed = new Set<Element>();
+  for (const candidate of extracted) {
+    for (let parent = composedParent(candidate.element); parent; parent = composedParent(parent)) {
+      const ancestor = byElement.get(parent); if (!ancestor) continue;
+      if (candidate.question.options.length < 2 && ancestor.question.options.length >= 2) removed.add(candidate.element);
+      if (ancestor.question.options.length < 2 || candidate.question.options.length >= 2) removed.add(parent);
+    }
+    yield;
+  }
+  const roots = extracted.filter(candidate => !removed.has(candidate.element));
   const seen = new Set<string>();
   const results: PageQuestionCandidate[] = [];
   for (const candidate of roots) {
@@ -269,7 +340,7 @@ export function extractPageQuestions(root: Element = document.body, scrollOffset
       // A single standalone long image/canvas can contain the entire question
       // without any semantic DOM wrapper. Ignore icons and excluded page UI.
       const images = visualsWithin(root).filter((image) => {
-        const rect = image.getBoundingClientRect();
+        const rect = boundsOf(image);
         return rect.width >= 280 && rect.height >= 240;
       });
       if (images.length !== 1) return [];
@@ -313,7 +384,9 @@ export function extractFromElement(element: Element, clip?: { x: number; y: numb
   // Alt text such as "option A" or "code screenshot" is not a transcription
   // of the code. Image options must always go through recognition.
   const hasImageOption = dedup.some((node) => visualsWithin(node, clip).length > 0);
-  const hasRelevantVisual = visualElements.length > 0 && (VISUAL_CUE.test(`${allText}\n${imageContext}`) || hasUnlabelledVisual || hasImageOption || !stem || options.length < 2);
+  const hasCssImage = [element, ...queryComposedAll(element, "*")].some(node => intersects(node, clip) && /url\(/i.test(styleOf(node).backgroundImage));
+  const hasEmbeddedFrame = element.matches("iframe,frame") || queryComposedAll(element, "iframe,frame").some(node => intersects(node, clip));
+  const hasRelevantVisual = hasCssImage || hasEmbeddedFrame || visualElements.length > 0 && (VISUAL_CUE.test(`${allText}\n${imageContext}`) || hasUnlabelledVisual || hasImageOption || !stem || options.length < 2);
   const hasFormulaMarkup = element.matches("math,msup,msub,sup,sub,[class*='katex' i],[class*='mathjax' i]") || queryComposedAll(element, "math,msup,msub,sup,sub,[class*='katex' i],[class*='mathjax' i]").length > 0;
   const complete = !!stem && options.length >= 2 && options.every((option) => option.text.trim());
   const warnings: RecognitionWarning[] = complete ? [] : ["INCOMPLETE_OPTIONS"];

@@ -288,23 +288,32 @@ try {
     await questionPage.$eval("#choice-a", (element) => element.dispatchEvent(new MouseEvent("dblclick", { bubbles: true, altKey: true })));
     await questionPage.waitForSelector('[data-jev-swot-root]');
     const pageSession = await questionPage.createCDPSession();
-    await expandCompactFailure(pageSession);
     const deadline = Date.now()+60_000;
     while (true) {
       const { nodes: current } = await pageSession.send("Accessibility.getFullAXTree");
       const text = current.map((node) => node.name?.value).join(" ");
-      if (text.includes("允许本次上传")) break;
+      if (text.includes("允许本次上传") && text.includes("已处理 5 / 5 题")) break;
       if (Date.now() > deadline) throw new Error(`Current-view screenshot did not reach vision consent: ${text}`);
       await new Promise((resolve) => setTimeout(resolve,50));
     }
-    if (await questionPage.$('[data-jev-swot-root="page-results"]')) throw new Error("Legacy batch confirmation still appeared");
+    if (!await questionPage.$('[data-jev-swot-root="page-results"]')) throw new Error("Mixed batch results did not appear");
     const state = await questionPage.evaluate(() => ({ scrollY, nestedY:document.querySelector('#nested-list').scrollTop, events:window.__scrollEvents, bodyUnchanged:window.__bodyBefore===document.body.innerHTML, checked:!!document.querySelector('input:checked') }));
     if (state.scrollY!==100 || state.nestedY!==160 || !state.bodyUnchanged || state.checked) throw new Error(`Read-only scan modified the original page: ${JSON.stringify(state)}`);
     if ((await browser.pages()).length !== tabsBefore) throw new Error("Read-only scan opened another tab");
     const crossFrame = questionPage.frames().find((frame) => frame.url().includes(`${frameAddress.port}/frame.html`));
     const frameState = await crossFrame.evaluate(() => ({y:scrollY,events:window.__scrollEvents}));
     if (frameState.y !== 80 || frameState.events !== 0) throw new Error(`Read-only frame scan scrolled: ${JSON.stringify(frameState)}`);
-    if (jevRequests !== requestsBefore || jevQuestionStems.slice(stemsBefore).length !== 0 || visionRequests !== visionBefore) throw new Error("Current view was uploaded or hidden DOM questions were sent before consent");
+    const scannedStems = jevQuestionStems.slice(stemsBefore);
+    if (jevRequests !== requestsBefore + 4 || scannedStems.length !== 4 || visionRequests !== visionBefore || scannedStems.some(stem => /frame|diagram/i.test(stem))) throw new Error(`Loaded text questions were not isolated from image/frame consent: ${JSON.stringify(scannedStems)}`);
+    // Open a completed text row to retain the existing live hint-style check.
+    let nodes = (await pageSession.send("Accessibility.getFullAXTree")).nodes;
+    const review = nodes.find(node => node.role?.value === "button" && node.name?.value === "详情 / 校正");
+    let control = await pageSession.send("DOM.resolveNode", { backendNodeId: review.backendDOMNodeId });
+    await pageSession.send("Runtime.callFunctionOn", { objectId: control.object.objectId, functionDeclaration: "function(){this.click()}", returnByValue: true });
+    nodes = (await pageSession.send("Accessibility.getFullAXTree")).nodes;
+    const details = nodes.find(node => node.role?.value === "button" && node.name?.value === "查看详情");
+    control = await pageSession.send("DOM.resolveNode", { backendNodeId: details.backendDOMNodeId });
+    await pageSession.send("Runtime.callFunctionOn", { objectId: control.object.objectId, functionDeclaration: "function(){this.click()}", returnByValue: true });
     await page.evaluate(async () => {
       const { settings } = await chrome.storage.local.get("settings");
       await chrome.storage.local.set({ settings: { ...settings, hintStyle: { fontSize: 32, opacity: .25, color: "#cc2233" } } });

@@ -1,10 +1,10 @@
 import { elementFromRect, extractFromElement } from "./extract";
 import { ResultOverlay } from "./overlay";
 import { isSelectionShortcut } from "./shortcut";
-import { captureViewportSnapshot, SnapshotCaptureError, type ViewportSnapshot } from "./viewport-snapshot";
+import { captureViewportSnapshot, viewportQuestion, SnapshotCaptureError, type ViewportSnapshot } from "./viewport-snapshot";
 import { requiresRecognitionFallback } from "../core/question";
 import { captureScrollingPage } from "./scroll-capture";
-import { currentPageQuestions } from "./whole-page";
+import { questionCaptureElement, scanPageQuestions } from "./whole-page";
 import { PageResultsOverlay } from "./page-results";
 import { CONTEXT_REFRESH_MESSAGE, disconnectWorkerPort, extensionContextAvailable, runtimeErrorMessage, sendWorkerMessage } from "./runtime";
 import type { ExtractedQuestion, PersistentSettings, ProbabilityResult, RuntimeProgressMessage, WorkerResponse } from "../shared/types";
@@ -29,10 +29,11 @@ function initializeContent() {
   let analysisSequence = 0;
   let activeRequestId: string | undefined;
   let activeScrollCapture: AbortController | undefined;
+  let activePageScan: AbortController | undefined;
   let explanationPort: chrome.runtime.Port | undefined;
   const wholePageQuestions = new WeakSet<ExtractedQuestion>();
   const wholePageSnapshots = new WeakMap<ExtractedQuestion, ViewportSnapshot>();
-  let domBatch: { results: PageResultsOverlay; requests: Map<string, number>; cancelled: boolean } | undefined;
+  let domBatch: { results: PageResultsOverlay; requests: Map<string, number>; captures: Map<number, AbortController>; cancelled: boolean } | undefined;
   let selectionCaptureAuthorized = false;
   let browserCaptureAuthorized = false;
   let disabledForSite: boolean | undefined;
@@ -80,7 +81,8 @@ function initializeContent() {
     void whenSiteEnabled(() => window === window.top ? analyzeWholePage(browserCaptureAuthorized) : requestTopPageScan());
   }
   function onKeyDown(event: KeyboardEvent) {
-    if (event.key === "Escape" && activeScrollCapture) { event.preventDefault(); overlay.dismiss(); return; }
+    if (event.key === "Escape" && domBatch?.captures.size) { event.preventDefault(); domBatch.results.cancel(); return; }
+    if (event.key === "Escape" && (activeScrollCapture || activePageScan)) { event.preventDefault(); overlay.dismiss(); return; }
     // Chrome may leave a suggested command unassigned when Ctrl/Command+Shift+Y
     // conflicts with the browser or another extension.  Once this content
     // script is present (persistent optional page access or an activeTab
@@ -135,10 +137,17 @@ function initializeContent() {
   }
   function cancelOnEscape(event: KeyboardEvent) { if (event.key === "Escape") { selectionCaptureAuthorized = false; cleanup(); } }
   function cleanup() { selecting = false; selectionBox?.remove(); selectionBox = null; selectionSurface?.remove(); selectionSurface = null; document.documentElement.style.cursor = previousCursor; previousCursor = ""; if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true }); previousFocus = null; document.removeEventListener("pointerdown", down, true); document.removeEventListener("pointermove", move, true); document.removeEventListener("pointerup", up, true); document.removeEventListener("keydown", cancelOnEscape, true); }
-  function analyzeWholePage(captureAuthorized: boolean) {
+  async function analyzeWholePage(captureAuthorized: boolean) {
     if (selecting) cleanup();
     selectionCaptureAuthorized = false;
-    const questions = currentPageQuestions();
+    cancelActive();
+    const controller = new AbortController(); activePageScan = controller;
+    overlay.loading(viewportQuestion(), captureAuthorized);
+    let questions: ExtractedQuestion[];
+    try { questions = await scanPageQuestions(controller.signal); }
+    catch { return; }
+    finally { if (activePageScan === controller) activePageScan = undefined; }
+    if (controller.signal.aborted) return;
     if (questions.length > 1) { analyzeDomQuestions(questions, captureAuthorized); return; }
     const question = questions[0];
     if (question.warnings.includes("INCOMPLETE_OPTIONS")) wholePageQuestions.add(question);
@@ -146,9 +155,10 @@ function initializeContent() {
   }
   function analyzeDomQuestions(questions: ExtractedQuestion[], captureAuthorized: boolean) {
     overlay.dismiss();
-    const batch = { results: undefined as unknown as PageResultsOverlay, requests: new Map<string, number>(), cancelled: false };
+    const batch = { results: undefined as unknown as PageResultsOverlay, requests: new Map<string, number>(), captures: new Map<number, AbortController>(), cancelled: false };
     const stop = () => {
       batch.cancelled = true;
+      batch.captures.forEach(controller => controller.abort());
       for (const requestId of batch.requests.keys()) void sendWorkerMessage({ type: "CANCEL", requestId }).catch(() => undefined);
       batch.requests.clear();
       if (domBatch === batch) domBatch = undefined;
@@ -160,22 +170,26 @@ function initializeContent() {
       if (visionConsent) choices.set(index, { visionConsent, rememberVisionConsent: visionConsent === "allow" && rememberVisionConsent });
       const requestId = crypto.randomUUID();
       batch.requests.set(requestId, index);
-      batch.results.setProgress(index, "正在分析文本题…");
+      batch.results.setProgress(index, "正在分析这道题…");
       const question = batch.results.itemAt(index).question;
       let response: WorkerResponse;
+      let snapshot = snapshots.get(index);
       try {
-        let snapshot = snapshots.get(index);
         if (!snapshot && requiresRecognitionFallback(question)) {
-          snapshot = await captureViewportSnapshot(sendWorkerMessage, () => batch.results.suspend());
+          const controller = new AbortController(); batch.captures.set(index, controller);
+          try { snapshot = await captureScrollingPage(sendWorkerMessage, () => batch.results.suspend(), controller.signal, questionCaptureElement(question)); }
+          finally { batch.captures.delete(index); }
+          if (snapshot.pageRect) { question.sourceRect = snapshot.pageRect; question.sourceClipRect = snapshot.pageClipRect; question.coordinateSpace = "document"; }
+          else { question.sourceRect = snapshot.rect; question.coordinateSpace = undefined; }
           snapshots.set(index, snapshot);
         }
         if (snapshot) wholePageSnapshots.set(question, snapshot);
         if (batch.cancelled) return;
         response = await sendWorkerMessage({ type: "ANALYZE", requestId, question, captureAuthorized: captureAuthorized || !!snapshot,
-          screenshot: snapshot?.imageDataUrl, devicePixelRatio: snapshot?.devicePixelRatio ?? window.devicePixelRatio, ...choices.get(index) });
+          screenshot: snapshot?.imageDataUrl, screenshotTiles: snapshot?.tiles, screenshotRect: snapshot?.pageRect ? snapshot.rect : undefined, devicePixelRatio: snapshot?.devicePixelRatio ?? window.devicePixelRatio, ...choices.get(index) });
       } catch (error) { response = analysisFailure(error); }
       batch.requests.delete(requestId);
-      if (!batch.cancelled) batch.results.setResult(index, response);
+      if (!batch.cancelled) { if (snapshot && response.question) wholePageSnapshots.set(response.question, snapshot); batch.results.setResult(index, response); }
     };
     batch.results = new PageResultsOverlay(questions, () => {
       void (async () => {
@@ -201,8 +215,8 @@ function initializeContent() {
   async function analyze(question: ExtractedQuestion, visionConsent?: "allow" | "deny", captureAuthorized = false, rememberVisionConsent = false) {
     cancelActive(); const sequence = ++analysisSequence, requestId = crypto.randomUUID(); activeRequestId = requestId; overlay.loading(question, captureAuthorized, visionConsent);
     let response: WorkerResponse;
+    let snapshot = wholePageSnapshots.get(question);
     try {
-      let snapshot = wholePageSnapshots.get(question);
       if (wholePageQuestions.has(question) && !snapshot) {
         const controller = new AbortController();
         activeScrollCapture = controller;
@@ -216,11 +230,11 @@ function initializeContent() {
         wholePageSnapshots.set(question, snapshot);
       }
       if (sequence !== analysisSequence) return;
-      response = await sendWorkerMessage({ type: "ANALYZE", requestId, question, screenshot: snapshot?.imageDataUrl, screenshotTiles: snapshot?.tiles, devicePixelRatio: snapshot?.devicePixelRatio ?? window.devicePixelRatio, visionConsent, rememberVisionConsent, captureAuthorized: captureAuthorized || !!snapshot });
+      response = await sendWorkerMessage({ type: "ANALYZE", requestId, question, screenshot: snapshot?.imageDataUrl, screenshotTiles: snapshot?.tiles, screenshotRect: snapshot?.pageRect ? snapshot.rect : undefined, devicePixelRatio: snapshot?.devicePixelRatio ?? window.devicePixelRatio, visionConsent, rememberVisionConsent, captureAuthorized: captureAuthorized || !!snapshot });
     } catch (error) {
       response = analysisFailure(error);
     }
-    if (sequence === analysisSequence) { activeRequestId = undefined; overlay.show(response); }
+    if (sequence === analysisSequence) { if (snapshot && response.question) wholePageSnapshots.set(response.question, snapshot); activeRequestId = undefined; overlay.show(response); }
   }
   function analysisFailure(error: unknown): WorkerResponse {
     return { ok: false, code: error instanceof SnapshotCaptureError ? error.code : "UNEXPECTED", message: runtimeErrorMessage(error), recoverable: true };
@@ -272,6 +286,7 @@ function initializeContent() {
   }
   function cancelActive() {
     analysisSequence++;
+    activePageScan?.abort(); activePageScan = undefined;
     activeScrollCapture?.abort(); activeScrollCapture = undefined;
     domBatch?.results.dismiss();
     if (activeRequestId) { void sendWorkerMessage({ type: "CANCEL", requestId: activeRequestId }).catch(() => undefined); activeRequestId = undefined; }

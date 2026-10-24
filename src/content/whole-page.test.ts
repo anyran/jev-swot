@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { currentPageQuestions } from "./whole-page";
+import { currentPageQuestions, questionCaptureElement, scanPageQuestions } from "./whole-page";
 
 const currentPageQuestion = () => currentPageQuestions()[0];
 
@@ -17,7 +17,7 @@ describe("whole page DOM first", () => {
     const before = document.body.innerHTML;
     const question = currentPageQuestion();
     expect(question).toMatchObject({ stem: "哪个数字是偶数？", questionType: "single", warnings: [], options: [{ label: "A", text: "3" }, { label: "B", text: "4" }] });
-    expect(question.coordinateSpace).toBeUndefined();
+    expect(question.coordinateSpace).toBe("document");
     expect(document.body.innerHTML).toBe(before);
   });
   it("keeps complete DOM text when custom labels do not declare the question type", () => {
@@ -36,7 +36,11 @@ describe("whole page DOM first", () => {
   it("keeps multiple complete text questions separate", () => {
     document.body.insertAdjacentHTML("beforeend", '<section class="question"><h2>下一个偶数？</h2><label><input type="radio">A. 5</label><label><input type="radio">B. 6</label></section>');
     const [first, second] = document.querySelectorAll("section");
-    Object.defineProperty(document, "elementFromPoint", { configurable: true, value: vi.fn().mockReturnValueOnce(first).mockReturnValueOnce(second).mockReturnValueOnce(first).mockReturnValueOnce(first).mockReturnValueOnce(second).mockReturnValueOnce(second) });
+    vi.mocked(Element.prototype.getBoundingClientRect).mockImplementation(function(this: Element) {
+      const y = this === second ? 300 : 20, height = this.tagName === "SECTION" ? 240 : 30;
+      return { x: 20, y, width: 500, height, right: 520, bottom: y + height } as DOMRect;
+    });
+    Object.defineProperty(document, "elementFromPoint", { configurable: true, value: (_x: number, y: number) => y < 300 ? first : second });
     const questions = currentPageQuestions();
     expect(questions.map(question => question.stem)).toEqual(["哪个数字是偶数？", "下一个偶数？"]);
     expect(questions.map(question => question.options.map(option => option.text))).toEqual([["3", "4"], ["5", "6"]]);
@@ -51,4 +55,48 @@ describe("whole page DOM first", () => {
     expect(currentPageQuestion().sourceRect).toMatchObject({ width: innerWidth, height: innerHeight });
     expect(currentPageQuestion().warnings).toContain("INCOMPLETE_OPTIONS");
   });
+});
+
+
+it("keeps three text questions, one image question, and an offscreen text question separate", async () => {
+  document.body.innerHTML = Array.from({ length: 5 }, (_, i) => `<section class="question"><h2>第 ${i + 1} 题</h2><label><input type="radio">A. 甲</label><label><input type="radio">B. ${i === 3 ? '<img alt="代码选项">' : '乙'}</label></section>`).join("");
+  const sections = [...document.querySelectorAll("section")];
+  vi.mocked(Element.prototype.getBoundingClientRect).mockImplementation(function(this: Element) {
+    const i = sections.indexOf(this.closest("section")!);
+    const y = Math.max(0, i) * 250 + 10;
+    return { x: 20, y, width: 500, height: this.tagName === "SECTION" ? 200 : 30, right: 520, bottom: y + (this.tagName === "SECTION" ? 200 : 30) } as DOMRect;
+  });
+  Object.defineProperty(document, "elementFromPoint", { configurable: true, value: (_x: number, y: number) => sections[Math.floor(y / 250)] });
+  const questions = await scanPageQuestions();
+  expect(questions).toHaveLength(5);
+  expect(questions.map(question => question.stem)).toEqual(["第 1 题", "第 2 题", "第 3 题", "第 4 题", "第 5 题"]);
+  expect(questions.map(question => !!questionCaptureElement(question))).toEqual([false, false, false, true, false]);
+  expect(questions[4].sourceRect.y).toBeGreaterThan(innerHeight);
+});
+it("does not return a screenshot fallback after cancellation", async () => {
+  const controller = new AbortController(); controller.abort();
+  await expect(scanPageQuestions(controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+});
+
+
+it("keeps an explicit CSS image question in a mixed batch even without text or options", () => {
+  document.body.insertAdjacentHTML("beforeend", '<section class="question" style="background-image:url(code.png)"></section>');
+  const [first, second] = [...document.querySelectorAll("section")];
+  vi.mocked(Element.prototype.getBoundingClientRect).mockImplementation(function(this: Element) {
+    const y = this === second ? 300 : 20, height = this.tagName === "SECTION" ? 240 : 30;
+    return { x: 20, y, width: 500, height, right: 520, bottom: y + height } as DOMRect;
+  });
+  Object.defineProperty(document, "elementFromPoint", { configurable: true, value: (_x: number, y: number) => y < 300 ? first : second });
+  const questions = currentPageQuestions();
+  expect(questions).toHaveLength(2);
+  expect(questions[0].warnings).toEqual([]);
+  expect(questionCaptureElement(questions[1])).toBe(second);
+});
+
+
+it("scopes a loaded-document scan to the foreground modal", () => {
+  document.body.insertAdjacentHTML("beforeend", '<dialog open><section class="question"><h2>前景题目</h2><label><input type="radio">A. 是</label><label><input type="radio">B. 否</label></section></dialog>');
+  const foreground = document.querySelector("dialog section")!;
+  Object.defineProperty(document, "elementFromPoint", { configurable: true, value: () => foreground });
+  expect(currentPageQuestions().map(question => question.stem)).toEqual(["前景题目"]);
 });

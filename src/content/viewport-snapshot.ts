@@ -4,7 +4,7 @@ export class SnapshotCaptureError extends Error {
   constructor(public code: string, message: string) { super(message); }
 }
 
-export interface ViewportSnapshot { imageDataUrl: string; tiles?: VisionImage[]; rect: DOMRectLike; devicePixelRatio: number }
+export interface ViewportSnapshot { imageDataUrl: string; tiles?: VisionImage[]; rect: DOMRectLike; pageRect?: DOMRectLike; pageClipRect?: DOMRectLike; devicePixelRatio: number }
 
 export function waitForPaint(): Promise<void> {
   return new Promise(resolve => {
@@ -41,4 +41,15 @@ export async function captureViewportSnapshot(
     }
     return { imageDataUrl: response.imageDataUrl, rect, devicePixelRatio: viewport.dpr };
   } finally { resume(); }
+}
+
+/** Resolve the actual painted node through open shadow hosts. */
+export function deepElementFromPoint(x: number, y: number): Element | null {
+  let hit = document.elementFromPoint?.(x, y) ?? null;
+  while (hit?.shadowRoot?.elementFromPoint) {
+    const inner = hit.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === hit) break;
+    hit = inner;
+  }
+  return hit;
 }

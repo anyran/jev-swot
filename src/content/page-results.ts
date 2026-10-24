@@ -1,3 +1,4 @@
+import { OverlayState } from "./overlay-state";
 import type { ExtractedQuestion, WorkerResponse } from "../shared/types";
 
 export type PageResultState = "queued" | "running" | "done" | "failed" | "skipped";
@@ -10,6 +11,7 @@ export interface PageResultItem {
 }
 
 export class PageResultsOverlay {
+  private viewState = new OverlayState();
   private host = document.createElement("div");
   private root: ShadowRoot;
   private items: PageResultItem[];
@@ -116,19 +118,20 @@ export class PageResultsOverlay {
 
   private render() {
     if (this.closed) return;
+    this.viewState.capture(this.root);
     if (!this.host.isConnected) document.documentElement.append(this.host);
     const rows = this.items.length
       ? this.items.map((item, index) => this.renderItem(item, index)).join("")
       : this.scanning
-        ? `<article><p class="running">正在逐题分析当前可见的文本题…</p><small>需要截图时使用浏览器当前画面，并在上传前检查授权。</small></article>`
+        ? `<article><p class="running">正在逐题分析已加载的题目…</p><small>需要截图时使用浏览器当前画面，并在上传前检查授权。</small></article>`
         : `<article><p class="error">${escapeHtml(this.emptyMessage)}</p><small>可使用框选快捷键对单道图片题或特殊布局题进行识别。</small></article>`;
     const summary = this.scanning
       ? `正在分析 · 已处理 ${this.items.filter((item) => item.state === "done" || item.state === "failed" || item.state === "skipped").length} / ${this.items.length} 题`
       : this.started
         ? `已处理 ${this.items.filter((item) => item.state === "done" || item.state === "failed" || item.state === "skipped").length} / ${this.items.length} 题`
-        : "将逐题分析当前可见、无遮挡的主页面文本题。需要图像识别时使用浏览器截图，上传前检查本次或当前网站授权。";
+        : "将逐题分析已加载、可定位的主页面题目（含屏幕外题目）。需要图像识别时使用浏览器截图，上传前检查本次或当前网站授权。";
     const permissionNote = !this.started
-      ? `<p class="permission-note"><b>图片题识别：</b>使用当前标签页的实际截图；整页回退可能前台滚动并在完成后恢复位置。框架仅识别画面中已展示的像素，不读取网页原图。</p>`
+      ? `<p class="permission-note"><b>图片题识别：</b>使用当前标签页的实际截图；图片题截图可能前台滚动并在完成后恢复位置。框架仅识别画面中已展示的像素，不读取网页原图。</p>`
       : "";
     const warning = this.scanWarning ? `<p class="error">${escapeHtml(this.scanWarning)}</p>` : "";
     const action = !this.started
@@ -137,6 +140,7 @@ export class PageResultsOverlay {
         ? `<button data-action="close">关闭</button>`
         : `<button data-action="cancel" ${this.cancelled ? "disabled" : ""}>取消整页分析</button>`;
     this.root.innerHTML = `<style>${CSS}</style><section><header><b>整页逐题识别</b><button data-action="close" aria-label="关闭">×</button></header><main><p class="summary">${escapeHtml(summary)}</p>${permissionNote}${warning}<div class="items">${rows}</div><footer>${action}</footer></main></section>`;
+    this.viewState.restore(this.root);
     this.root.querySelector('[data-action="start"]')?.addEventListener("click", () => {
       this.start();
     });
@@ -164,13 +168,15 @@ export class PageResultsOverlay {
     let result = "";
     if (item.state === "queued") result = `<small>等待处理</small>`;
     else if (item.state === "running") result = `<small class="running">${escapeHtml(item.message ?? "正在分析…")}</small>`;
-    else if (item.state === "skipped") result = `<small>${escapeHtml(item.message ?? "已跳过")}</small><button data-retry="${index}" data-consent="retry">重新尝试这道题</button>`;
+    else if (item.state === "skipped") result = `<small>${escapeHtml(item.message ?? "已跳过")}</small>${this.cancelled ? "" : `<button data-retry="${index}" data-consent="retry">重新尝试这道题</button>`}`;
     else if (!item.response?.ok) {
       const response = item.response;
-      const consent = response?.code === "VISION_CONSENT_REQUIRED"
+      const consent = !this.cancelled && response?.code === "VISION_CONSENT_REQUIRED"
         ? `<label class="remember-site"><input type="checkbox" data-remember-site="${index}" ${item.rememberVisionConsent ? "checked" : ""}>当前网站后续都允许</label><div class="actions"><button data-retry="${index}" data-consent="deny">仅本地 OCR</button><button class="primary" data-retry="${index}" data-consent="allow">允许本次上传</button></div>`
         : "";
-      const recovery = response?.code !== "VISION_CONSENT_REQUIRED"
+      const recovery = this.cancelled
+        ? `<small>已取消整页分析；重新触发整页识别可再试。</small>`
+        : response?.code !== "VISION_CONSENT_REQUIRED"
         ? `<div class="actions"><button data-retry="${index}" data-consent="retry">重新尝试这道题</button>${this.onSelect ? `<button data-select="${index}">框选当前可见题目</button>` : ""}<button data-skip="${index}">跳过这道题</button></div><small>单题失败不会阻止其他题目。框选截图若需浏览器授权，可点击扩展图标或使用浏览器快捷键。</small>`
         : `<button data-skip="${index}">跳过这道题</button>`;
       result = `<p class="error">${escapeHtml(response?.message ?? item.message ?? "分析失败")}</p>${consent}${recovery}`;
@@ -188,7 +194,7 @@ export class PageResultsOverlay {
       const warning = answer.consistency === "unverified" ? `<small>${escapeHtml(answer.reviewWarning ?? "未完成复核，仅供参考。")}</small>` : "";
       result = `<p class="answer">可能答案：${escapeHtml(answer.answerLabels.join("、"))}${answer.consistency === "unverified" ? " · 未复核" : ""}</p>${warning}${item.response.detailsUnavailableReason ? `<p class="error">${escapeHtml(item.response.detailsUnavailableReason)}</p>` : ""}<p>${escapeHtml(answer.explanation)}</p>${points}<small>不确定性：${escapeHtml(answer.uncertainty)}</small><button class="review" data-review="${index}">详情 / 校正</button>`;
     } else result = `<p class="error">没有收到可显示的分析结果。</p>`;
-    return `<article><header><b>第 ${index + 1} 题</b><span>${escapeHtml(item.state === "done" ? "完成" : item.state === "failed" ? "需处理" : "")}</span></header><p class="question">${question}</p>${result}</article>`;
+    return `<article data-item="${index}"><header><b>第 ${index + 1} 题</b><span>${escapeHtml(item.state === "done" ? "完成" : item.state === "failed" ? "需处理" : "")}</span></header><p class="question">${question}</p>${result}</article>`;
   }
 }
 

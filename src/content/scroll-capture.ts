@@ -1,3 +1,4 @@
+import { captureQuestionPixels } from "./question-capture";
 import type { DOMRectLike, ScrollCapturePiece, WorkerRequest, WorkerResponse } from "../shared/types";
 import { captureViewportSnapshot, waitForPaint as paint, type ViewportSnapshot } from "./viewport-snapshot";
 
@@ -54,7 +55,7 @@ function edgeInsets(target: ScrollTarget) {
 }
 
 /** Scroll the current tab in the foreground and always restore its reading position. */
-export async function captureScrollingPage(send: Send, suspend: () => () => void, signal?: AbortSignal): Promise<ViewportSnapshot> {
+export async function captureScrollingPage(send: Send, suspend: () => () => void, signal?: AbortSignal, questionElement?: Element): Promise<ViewportSnapshot> {
   const previous = captureQueue;
   let release!: () => void;
   captureQueue = new Promise<void>(resolve => { release = resolve; });
@@ -73,6 +74,7 @@ export async function captureScrollingPage(send: Send, suspend: () => () => void
     // Check native capture permission before moving the page at all.
     const initial = await captureViewportSnapshot(send, suspend);
     check();
+    if (questionElement) return await captureQuestionPixels(questionElement, send, suspend, check);
     target = captureTarget();
     if (!target) return initial;
     originalInnerTop = target.top();

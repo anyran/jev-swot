@@ -260,7 +260,7 @@ export async function handle(request: Exclude<WorkerRequest, { type: "OCR" | "CR
         const ocrBoxes = pending.ocrBoxes ?? [];
         const structured = await structureOcrText(pending.ocrText ?? "", llm, secrets.llmApiKey, controller.signal, ocrBoxes);
         await cacheCapabilities(settings.llm, undefined, structured.structuredOutputDetected);
-        question = normalizeParsed(structured, pending.baseQuestion, "local-ocr", pending.baseQuestion.recognitionConfidence, ocrBoxes);
+        question = normalizeParsed(structured, pending.baseQuestion, "local-ocr", pending.baseQuestion.recognitionConfidence, ocrBoxes, { width: pending.width, height: pending.height });
         if (!hasStructuredQuestionFields(structured, true) || !hasOcrBoundaryEvidence(structured, ocrBoxes)) question.warnings = [...new Set([...question.warnings, "STRUCTURE_REVIEW_REQUIRED"])] as ExtractedQuestion["warnings"];
         attachOcrRects(question, ocrBoxes, pending.baseQuestion.sourceRect, pending.width, pending.height);
         preview = { imageDataUrl: pending.imageDataUrl, width: pending.width, height: pending.height, boxes: ocrBoxes, excludedText: structured.ignoredText?.trim() || undefined };
@@ -370,7 +370,7 @@ async function recognizeFallback(base: ExtractedQuestion, screenshot: string, de
   // Long captures already contain native tiles. Their overview is for preview
   // only and must never be cropped or used as the recognition input.
   const cropped = screenshotTiles?.length
-    ? { ok: true, imageDataUrl: screenshot, tiles: screenshotTiles, width: base.sourceRect.width, height: base.sourceRect.height }
+    ? { ok: true, imageDataUrl: screenshot, tiles: screenshotTiles, width: screenshotRect?.width ?? base.sourceRect.width, height: screenshotRect?.height ?? base.sourceRect.height }
     : await chrome.runtime.sendMessage({ type: "CROP_IMAGE", imageDataUrl: screenshot, rect: screenshotRect ?? base.sourceRect, devicePixelRatio });
   if (!cropped?.ok) throw new Error(cropped?.message ?? "截图裁切失败");
   if (signal.aborted) throw new Error("识别请求已取消。");
@@ -408,6 +408,8 @@ async function recognizeFallback(base: ExtractedQuestion, screenshot: string, de
   if (signal.aborted) throw new Error("识别请求已取消。");
   let parsed = parseQuestionText(ocr.text, base.sourceRect);
   if (parsed.questionType === "unknown" && base.questionType !== "unknown") parsed.questionType = base.questionType;
+  parsed.coordinateSpace = base.coordinateSpace;
+  parsed.sourceClipRect = base.sourceClipRect;
   parsed.context = base.context;
   parsed.visualDependency = base.visualDependency;
   parsed.visualDependencyReason = base.visualDependencyReason;
@@ -429,7 +431,7 @@ async function recognizeFallback(base: ExtractedQuestion, screenshot: string, de
       const structured = await structureOcrText(ocr.text, llm, secrets.llmApiKey, signal, ocr.boxes ?? []);
       await cacheCapabilities(settings.llm, undefined, structured.structuredOutputDetected);
       excludedText = typeof structured.ignoredText === "string" ? structured.ignoredText.trim() : "";
-      parsed = normalizeParsed(structured, parsed, "local-ocr", ocr.confidence, ocr.boxes ?? []);
+      parsed = normalizeParsed(structured, parsed, "local-ocr", ocr.confidence, ocr.boxes ?? [], { width: cropped.width, height: cropped.height });
       if (!hasStructuredQuestionFields(structured, true) || !hasOcrBoundaryEvidence(structured, ocr.boxes ?? [])) parsed.warnings.push("STRUCTURE_REVIEW_REQUIRED");
     } catch (error) {
       if (signal.aborted) throw error;
@@ -469,6 +471,7 @@ export function attachOcrRects(question: ExtractedQuestion, boxes: Array<{ x: nu
   const normalized = (text: string) => text.normalize("NFKC").replace(/\s+/g, "").toLowerCase();
   const lines = groupOcrBoxes(boxes);
   for (const option of question.options) {
+    if (option.sourceRects) continue;
     const matches = lines.filter(line => {
       const parsed = parseOptionLine(line.text, 0);
       return parsed && normalized(parsed.label) === normalized(option.label) && normalized(parsed.text) === normalized(option.text);

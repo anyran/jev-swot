@@ -8,9 +8,10 @@ function root(panel: PageResultsOverlay) { return (panel as unknown as { root: S
 describe("failed question recovery", () => {
   it("describes the current screenshot flow in every panel state", () => {
     const panel = new PageResultsOverlay([{ ...question, stem: "" }], vi.fn(), vi.fn(), vi.fn(), vi.fn(), vi.fn());
-    expect(root(panel).textContent).toContain("当前可见");
+    expect(root(panel).textContent).toContain("已加载");
     expect(root(panel).textContent).toContain("前台滚动");
-    expect(root(panel).textContent).not.toMatch(/后台读取|嵌入框架中已经加载|包括屏幕外/);
+    expect(root(panel).textContent).toContain("屏幕外题目");
+    expect(root(panel).textContent).not.toMatch(/后台读取|嵌入框架中已经加载/);
     panel.start();
     expect(root(panel).textContent).toContain("图片题（需要截图识别）");
     panel.dismiss();
@@ -73,4 +74,29 @@ describe("failed question recovery", () => {
     expect(retry).toHaveBeenLastCalledWith(0, "deny", false);
     panel.dismiss();
   });
+});
+
+
+it("keeps batch scroll and expanded probability rows when another row progresses", () => {
+  const panel = new PageResultsOverlay([question, question], vi.fn(), vi.fn(), vi.fn(), vi.fn(), vi.fn());
+  panel.start();
+  panel.setResult(0, { ok: true, probability: { mode: "single-distribution", options: [{ id: "a", label: "A", probability: 1 }], model: "test" } });
+  root(panel).querySelector<HTMLDetailsElement>("details")!.open = true;
+  root(panel).querySelector<HTMLElement>("main")!.scrollTop = 280;
+  panel.setProgress(1, "仍在识别");
+  expect(root(panel).querySelector<HTMLDetailsElement>("details")!.open).toBe(true);
+  expect(root(panel).querySelector<HTMLElement>("main")!.scrollTop).toBe(280);
+  panel.dismiss();
+});
+
+
+it("does not offer inactive retries or upload approval after batch cancellation", () => {
+  const panel = new PageResultsOverlay([question, question, question], vi.fn(), vi.fn(), vi.fn(), vi.fn(), vi.fn());
+  panel.start();
+  panel.setResult(0, { ok: false, code: "VISION_CONSENT_REQUIRED", message: "请授权", recoverable: true });
+  panel.skip(2);
+  panel.cancel();
+  expect(root(panel).querySelector("[data-retry],[data-skip],[data-remember-site]")).toBeNull();
+  expect(root(panel).textContent).toContain("重新触发整页识别");
+  panel.dismiss();
 });

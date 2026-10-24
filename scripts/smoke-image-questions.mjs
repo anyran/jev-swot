@@ -93,6 +93,10 @@ try {
       const question=index=>`<section class="question"><h2>Text question ${index}: which code is correct?</h2><label><input type="radio" name="q${index}">A. append</label><label><input type="radio" name="q${index}">B. insert</label><label><input type="radio" name="q${index}">C. extend</label><label><input type="radio" name="q${index}">D. None of the above</label></section>`;
       response.end(`<!doctype html><html><body style="margin:0">${question(1)}${question(2)}</body></html>`);return;
     }
+    if(route==="mixed"){
+      const question=index=>`<section class="question"><h2>Text question ${index}</h2>${["append","insert","extend","None of the above"].map((word,i)=>`<label><input type="radio" name="q${index}">${"ABCD"[i]}. ${word}</label>`).join("")}</section>`;
+      response.end(`<!doctype html><style>body{margin:0}section{padding:12px;width:760px;box-sizing:border-box;background:white}h2{margin:0;font:20px/24px sans-serif}label{display:block;line-height:24px}img{display:block}</style>${question(1)}${question(2)}${question(3)}<section class="question" id="mixed-image"><h2>Image question</h2>${picture}</section>${question(5)}<div style="height:800px"></div>`);return;
+    }
     if(["dom","dom-custom","incomplete"].includes(route)){
       const html=`<!doctype html><html><body style="margin:0"><section class="question"><h2>tp1 = (1, 2, 3). Add 4 to tp1?</h2><label><input type="radio" name="q">A. append</label><label><input type="radio" name="q">B. insert</label><label><input type="radio" name="q">C. extend</label><label><input type="radio" name="q">D. ${route!=="incomplete"?'None of the above':''}</label></section></body></html>`;
       response.end(route==='dom-custom'?html.replace(/<input[^>]*>/g,''):html);return;
@@ -194,6 +198,34 @@ try {
   await until(async()=>(await text()).includes("已处理 2 / 2 题"),"multiple text questions auto-start");
   if(requests.length!==manyBefore+2||(await text()).includes("开始整页分析"))throw new Error("Multiple text questions were flattened, captured, or required start confirmation");
   console.log("Hybrid smoke: multiple complete text questions analyzed separately, automatic start, zero screenshots");
+  await quiz.goto(`http://127.0.0.1:${server.address().port}/mixed`,{waitUntil:"networkidle0"});await quiz.bringToFront();
+  await quiz.evaluate(()=>scrollTo(0,80));
+  const mixedBefore=requests.length, mixedFetches=imageFetches;
+  await trigger();
+  await until(async()=>(await text()).includes("已处理 5 / 5 题")&&(await text()).includes("允许本次上传"),"mixed page completes text rows without image consent");
+  if(requests.length!==mixedBefore+4||requests.slice(mixedBefore).some(payload=>Array.isArray(payload.messages[1].content)))throw new Error("Mixed page captured a text question or flattened the batch");
+  if(await quiz.evaluate(()=>scrollY)!==80)throw new Error("Mixed capture did not restore the original position");
+  await click("允许本次上传");
+  await until(async()=>requests.length===mixedBefore+5&&!(await text()).includes("允许本次上传"),"mixed image retry");
+  const mixedImage=requests.at(-1).messages[1].content.find(part=>part.type==="image_url").image_url.url;
+  const referenceRect=await quiz.evaluate(()=>{
+    document.querySelector('[data-jev-swot-root="page-results"]').style.display="none";
+    const target=document.querySelector("#mixed-image");scrollTo(0,target.getBoundingClientRect().y+scrollY-8);
+    const r=target.getBoundingClientRect();
+    return {x:r.x,y:r.y,width:r.width,height:r.height,viewportWidth:innerWidth};
+  });
+  const mixedReference=await options.evaluate(()=>chrome.tabs.captureVisibleTab({format:"png"}));
+  const referenceBytes=Buffer.from(mixedReference.split(',')[1],"base64");
+  // Native capture can differ from CDP's emulated devicePixelRatio. Derive
+  // the actual screenshot scale exactly as the stitching implementation does.
+  const referenceScale=(await sharp(referenceBytes).metadata()).width/referenceRect.viewportWidth;
+  const nativeRect={left:Math.round(referenceRect.x*referenceScale),top:Math.round(referenceRect.y*referenceScale),width:Math.round(referenceRect.width*referenceScale),height:Math.round(referenceRect.height*referenceScale)};
+  const referencePixels=await normalized(await sharp(referenceBytes).extract(nativeRect).png().toBuffer());
+  const mixedPixels=await normalized(Buffer.from(mixedImage.split(',')[1],"base64"));
+  if(!mixedPixels.data.equals(referencePixels.data))throw new Error("Mixed question image differs from its native browser pixels");
+  await quiz.evaluate(()=>{scrollTo(0,80);document.querySelector('[data-jev-swot-root="page-results"]').style.display="";});
+  if(imageFetches!==mixedFetches)throw new Error("Mixed flow refetched an original image URL");
+  console.log("Mixed page: 3 text + 1 image + 1 offscreen text, four text requests, one consented image, exact cropped browser pixels, original position restored");
   await quiz.goto(`http://127.0.0.1:${server.address().port}/incomplete`,{waitUntil:"networkidle0"});await quiz.bringToFront();
   const incompleteBefore=requests.length;
   const incompleteReference=await options.evaluate(()=>chrome.tabs.captureVisibleTab({format:"png"}));

@@ -1,9 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { currentPageQuestions } from "./whole-page";
+import { scanPageQuestions, questionCaptureElement } from "./whole-page";
 import { sendWorkerMessage } from "./runtime";
 import { DEFAULT_SETTINGS, type ExtractedQuestion, type WorkerRequest, type WorkerResponse } from "../shared/types";
 
-vi.mock("./whole-page", () => ({ currentPageQuestions: vi.fn() }));
+vi.mock("./whole-page", () => ({ scanPageQuestions: vi.fn(), questionCaptureElement: vi.fn() }));
 vi.mock("./runtime", async original => ({
   ...await original<typeof import("./runtime")>(),
   sendWorkerMessage: vi.fn(), extensionContextAvailable: () => true
@@ -23,7 +23,7 @@ beforeEach(async () => {
   });
   vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => { callback(0); return 0; });
   vi.stubGlobal("chrome", { runtime: { onMessage: { addListener: vi.fn(fn => { listener = fn; }), removeListener: vi.fn() } } });
-  vi.mocked(currentPageQuestions).mockReturnValue([question, { ...question, stem: "第二题" }]);
+  vi.mocked(scanPageQuestions).mockResolvedValue([question, { ...question, stem: "第二题" }]);
   vi.mocked(sendWorkerMessage).mockImplementation(async (request: WorkerRequest) => request.type === "GET_SETTINGS"
     ? { ok: true, settings: DEFAULT_SETTINGS }
     : { ok: false, code: "QUESTION_INCOMPLETE", message: "test", recoverable: true });
@@ -111,7 +111,7 @@ describe("whole page orchestration", () => {
     expect(sendWorkerMessage).toHaveBeenCalledWith(expect.objectContaining({ type: "LOAD_DETAILS", detailToken: "batch-token" }));
   });
   it("preserves a native permission denial without sending an analysis or moving the page", async () => {
-    vi.mocked(currentPageQuestions).mockReturnValue([{ ...question, stem: "", options: [], warnings: ["INCOMPLETE_OPTIONS"] }]);
+    vi.mocked(scanPageQuestions).mockResolvedValue([{ ...question, stem: "", options: [], warnings: ["INCOMPLETE_OPTIONS"] }]);
     vi.mocked(sendWorkerMessage).mockImplementation(async request => request.type === "GET_SETTINGS"
       ? { ok: true, settings: DEFAULT_SETTINGS }
       : { ok: false, code: "CAPTURE_REQUIRES_SHORTCUT", message: "请按 Alt + Shift + X", recoverable: true });
@@ -127,7 +127,7 @@ describe("whole page orchestration", () => {
   it("does not scan or send questions on a disabled site", async () => {
     vi.mocked(sendWorkerMessage).mockResolvedValue({ ok: true, settings: { ...DEFAULT_SETTINGS, disabledHosts: [location.hostname] } });
     await new Promise(resolve => listener({ type: "START_PAGE_SCAN", captureAuthorized: true }, {}, resolve));
-    expect(currentPageQuestions).not.toHaveBeenCalled();
+    expect(scanPageQuestions).not.toHaveBeenCalled();
     expect(vi.mocked(sendWorkerMessage).mock.calls.every(([request]) => request.type !== "ANALYZE")).toBe(true);
   });
 });
@@ -141,3 +141,18 @@ async function startBatch() {
   await vi.waitFor(() => expect(analysisRequests()).toHaveLength(2));
   await vi.waitFor(() => expect(panel().querySelectorAll("[data-review], [data-retry]").length).toBeGreaterThanOrEqual(2));
 }
+
+
+it("submits five independent questions and captures only the image question with its native crop and page geometry", async () => {
+  const image = { ...question, stem: "图片题", options: [], warnings: ["INCOMPLETE_OPTIONS"] } as ExtractedQuestion;
+  const target = document.createElement("section"); document.body.append(target);
+  vi.mocked(scanPageQuestions).mockResolvedValue([question, { ...question, stem: "文本2" }, { ...question, stem: "文本3" }, image, { ...question, stem: "屏幕外文本" }]);
+  vi.mocked(questionCaptureElement).mockImplementation(q => q === image ? target : undefined);
+  const capture = vi.spyOn(await import("./scroll-capture"), "captureScrollingPage").mockResolvedValue({ imageDataUrl: "data:image/png;base64,cropped-question", rect: { x: 0, y: 0, width: 1400, height: 6000 }, pageRect: { x: 100, y: 1700, width: 700, height: 3000 }, pageClipRect: { x: 100, y: 1700, width: 700, height: 600 }, devicePixelRatio: 1 });
+  await new Promise(resolve => listener({ type: "START_PAGE_SCAN", captureAuthorized: true }, {}, resolve));
+  await vi.waitFor(() => expect(analysisRequests()).toHaveLength(5));
+  expect(capture).toHaveBeenCalledOnce(); expect(capture.mock.calls[0][3]).toBe(target);
+  expect(analysisRequests().filter(request => request.screenshot)).toHaveLength(1);
+  expect(analysisRequests()[3]).toMatchObject({ screenshotRect: { x: 0, y: 0, width: 1400, height: 6000 }, devicePixelRatio: 1, question: { coordinateSpace: "document", sourceRect: { x: 100, y: 1700, width: 700, height: 3000 }, sourceClipRect: { x: 100, y: 1700, width: 700, height: 600 } } });
+  target.remove();
+});

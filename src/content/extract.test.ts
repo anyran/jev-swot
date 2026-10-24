@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { extractFromElement, extractPageQuestions, findQuestionContainer } from "./extract";
+import { extractFromElement, extractPageQuestions, extractPageQuestionsAsync, findQuestionContainer } from "./extract";
 
 beforeEach(() => {
   document.body.innerHTML = `<main>
@@ -246,4 +246,19 @@ describe("DOM extraction", () => {
     document.body.append(canvas);
     expect(extractFromElement(canvas).warnings).toContain("VISION_MODEL_REQUIRED");
   });
+});
+
+
+it("allows a scheduled cancellation while scanning many question roots", async () => {
+  document.body.innerHTML = Array.from({ length: 30 }, (_, i) => `<section class="question"><h2>问题${i}</h2><label><input type="radio">A. 甲</label><label><input type="radio">B. 乙</label></section>`).join("");
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 0);
+  try { await expect(extractPageQuestionsAsync(document.body, controller.signal)).rejects.toMatchObject({ name: "AbortError" }); }
+  finally { clearTimeout(timer); }
+});
+it("does not keep cached text across subsequent scans", async () => {
+  document.body.innerHTML = '<section class="question"><h2>旧问题</h2><label><input type="radio">A. 甲</label><label><input type="radio">B. 乙</label></section>';
+  expect((await extractPageQuestionsAsync())[0].question.stem).toBe("旧问题");
+  document.querySelector("h2")!.textContent = "新问题";
+  expect((await extractPageQuestionsAsync())[0].question.stem).toBe("新问题");
 });
