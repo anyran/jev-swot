@@ -54,7 +54,7 @@ describe("foreground screenshot stitching", () => {
     expect(close).toHaveBeenCalledOnce();
   });
   it.each([13000, 35000])("keeps native tiles for %i CSS pixels without allocating a giant canvas", async (height) => {
-    setup();
+    const { close } = setup();
     const canvases: Array<{ width: number; height: number }> = [];
     vi.stubGlobal("OffscreenCanvas", class {
       constructor(public width: number, public height: number) { canvases.push({ width, height }); }
@@ -72,5 +72,7 @@ describe("foreground screenshot stitching", () => {
     expect(result.tiles?.map(tile => tile.rect)).toEqual(imageTiles(2000, height * 2));
     const last = result.tiles!.at(-1)!.rect;
     expect(last.y + last.height).toBe(height * 2);
+    expect(createImageBitmap).toHaveBeenCalledTimes(2);
+    expect(close).toHaveBeenCalledTimes(2);
   });
 });

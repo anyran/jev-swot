@@ -46,7 +46,8 @@ export function normalizeSettings(value: unknown): PersistentSettings {
   return {
     jev: {
       endpoint: text(jev.endpoint, DEFAULT_SETTINGS.jev.endpoint),
-      model: text(jev.model, DEFAULT_SETTINGS.jev.model)
+      model: text(jev.model, DEFAULT_SETTINGS.jev.model),
+      requestTimeoutSeconds: timeoutSeconds(jev.requestTimeoutSeconds, 30, 15)
     },
     llm: {
       baseUrl: text(llm.baseUrl, DEFAULT_SETTINGS.llm.baseUrl),

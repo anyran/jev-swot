@@ -13,7 +13,7 @@ export class LlmOutputError extends LlmError {
 }
 const MAX_VALIDATION_RETRIES = 3;
 const OPTION_LABEL_RE = /^(?:[A-Z]|\d{1,3})$/;
-type RetryBudget = { retries: number };
+type RetryBudget = { retries: number; deadline?: number; timeoutMs?: number };
 type OutputValidation = {
   budget?: RetryBudget;
   validate?: (data: Record<string, unknown>) => void;
@@ -146,7 +146,7 @@ export function reasoningCompatibilityWarning(settings: LLMSettings): string | u
 }
 async function call(settings: LLMSettings, apiKey: string, body: object, signal?: AbortSignal, timeoutMs = modelRequestTimeoutMs(settings)): Promise<Response> {
   if (signal?.aborted) throw new LlmError("模型请求已取消。", undefined, false, false);
-  if (timeoutMs <= 0) throw new LlmTimeoutError(modelRequestTimeoutMs(settings));
+  if (timeoutMs <= 0) throw new LlmTimeoutError(timeoutMs);
   const invalidBaseUrl = validateLlmBaseUrl(settings.baseUrl);
   if (invalidBaseUrl) throw new LlmError(invalidBaseUrl, undefined, false, false);
   const controller = new AbortController();
@@ -316,7 +316,7 @@ function normalizedOutput(data: Record<string, unknown>, schema: OutputSchema): 
   if (schema.properties?.answerOptionIds) delete normalized.answerOptionLabels;
   else if (schema.properties?.answerOptionLabels) delete normalized.answerOptionIds;
   if (schema.properties?.options && !schema.properties.stemLineIds) for (const field of ["stemLineIds", "optionLineIds", "ignoredLineIds"]) delete normalized[field];
-  for (const field of ["answerOptionIds", "answerOptionLabels"]) if (typeof normalized[field] === "string") normalized[field] = optionReferences(normalized[field]);
+  for (const field of ["answerOptionIds", "answerOptionLabels"]) if (typeof normalized[field] === "string" || Array.isArray(normalized[field])) normalized[field] = optionReferences(normalized[field]);
   if (typeof normalized.verdict === "string") normalized.verdict = normalized.verdict.trim().toLowerCase();
   return normalized;
 }
@@ -330,8 +330,9 @@ function nextValidationRetry(budget: RetryBudget, errors: string[]): void {
 async function structuredJson(messages: Message[], settings: LLMSettings, apiKey: string, schema: object, signal?: AbortSignal, visionRequest = false, timeoutMs = modelRequestTimeoutMs(settings), validation: OutputValidation = {}): Promise<{ data: Record<string, unknown>; structuredOutputDetected: "supported" | "unsupported" }> {
   const formats: Array<object | undefined> = settings.structuredOutput === "unsupported" ? [{ type: "json_object" }, undefined] : [{ type: "json_schema", json_schema: schema }, { type: "json_object" }, undefined];
   const definition = (schema as { schema: OutputSchema }).schema;
-  const deadline = Date.now() + timeoutMs;
   const budget = validation.budget ?? { retries: 0 };
+  const deadline = Math.min(Date.now() + timeoutMs, budget.deadline ?? Infinity);
+  const timeoutError = () => new LlmTimeoutError(budget.deadline != null && Date.now() >= budget.deadline ? budget.timeoutMs! : timeoutMs);
   const formattedMessages = outputMessages(messages, schema);
   let conversation = formattedMessages;
   let formatIndex = 0;
@@ -341,10 +342,10 @@ async function structuredJson(messages: Message[], settings: LLMSettings, apiKey
     const body: Record<string, unknown> = { model: settings.model, temperature: 0, messages: conversation };
     if (responseFormat) body.response_format = responseFormat;
     const remaining = deadline - Date.now();
-    if (remaining <= 0) throw new LlmTimeoutError(timeoutMs);
+    if (remaining <= 0) throw timeoutError();
     let response: Response;
     try { response = await call(settings, apiKey, body, signal, remaining); }
-    catch (error) { if (error instanceof LlmTimeoutError) throw new LlmTimeoutError(timeoutMs); throw error; }
+    catch (error) { if (error instanceof LlmTimeoutError) throw timeoutError(); throw error; }
     if (!response.ok) {
       const detail = await response.text().catch(() => "");
       const rejectedFormat = formatRejected(response.status, detail);
@@ -443,7 +444,8 @@ export async function answerWithRawText(text: string, settings: LLMSettings, api
 /** Generate → validate → review → feedback. All stages share one retry budget,
  * so nested format/semantic/consistency failures cannot multiply the limit. */
 async function answerAndReview(messages: Message[], settings: LLMSettings, apiKey: string, schema: object, question?: ExtractedQuestion, signal?: AbortSignal, visionRequest = false): Promise<DirectAnswerResult> {
-  const budget: RetryBudget = { retries: 0 };
+  const timeoutMs = modelRequestTimeoutMs(settings) + modelReviewTimeoutMs(settings);
+  const budget: RetryBudget = { retries: 0, deadline: Date.now() + timeoutMs, timeoutMs };
   const asAnswer = (data: Record<string, unknown>, structured?: "supported" | "unsupported") => question
     ? directAnswerFromIds(question, data.answerOptionIds, data.explanation, data.knowledgePoints, data.uncertainty, settings.model, structured)
     : directAnswerFromLabels(undefined, data.answerOptionLabels, data.explanation, data.knowledgePoints, data.uncertainty, settings.model, structured);
@@ -532,7 +534,7 @@ function optionReferences(value: unknown): string[] {
   return values.flatMap((item) => {
     if (typeof item !== "string" || !item.trim()) return [];
     const text = item.normalize("NFKC").trim();
-    return !Array.isArray(value) && /^(?:[A-Za-z]|\d+)(?:\s*[,、;；，]\s*(?:[A-Za-z]|\d+))+$/.test(text) ? text.split(/\s*[,、;；，]\s*/) : [item.trim()];
+    return /^(?:[A-Za-z]|\d+)(?:\s*[,、;；，]\s*(?:[A-Za-z]|\d+))+$/.test(text) ? text.split(/\s*[,、;；，]\s*/) : [item.trim()];
   });
 }
 function normalizeOptionReference(value: string): string {

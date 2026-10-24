@@ -1,3 +1,4 @@
+import { timeoutSeconds } from "../shared/model-timeouts";
 import { DEFAULT_SETTINGS, type ExtractedQuestion, type JevSettings, type ProbabilityResult } from "../shared/types";
 
 type JevAnswer = { type: "choice"; probabilities: Record<string, unknown>; confidence?: unknown } | { type: "noul"; noul: unknown };
@@ -38,11 +39,13 @@ export async function askJev(question: ExtractedQuestion, apiKey: string, signal
     headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
     body: JSON.stringify({ state, model: settings.model.trim(), questions })
   };
-  let response = await timedFetch(settings.endpoint.trim(), init, signal);
+  const timeoutMs = timeoutSeconds(settings.requestTimeoutSeconds, 30, 15) * 1000;
+  const deadline = Date.now() + timeoutMs;
+  let response = await timedFetch(settings.endpoint.trim(), init, deadline, timeoutMs, signal);
   if (response.status === 429 || response.status >= 500) {
     const retryAfter = Math.min(2_000, Number(response.headers.get("retry-after") ?? 0) * 1_000 || 250);
-    await delay(retryAfter, signal);
-    response = await timedFetch(settings.endpoint.trim(), init, signal);
+    await delay(Math.min(retryAfter, Math.max(0, deadline - Date.now())), signal);
+    response = await timedFetch(settings.endpoint.trim(), init, deadline, timeoutMs, signal);
   }
   if (!response.ok) throw await apiError("JEV", response, apiKey);
   const data = await response.json() as { model?: string; answers?: Record<string, JevAnswer> };
@@ -68,16 +71,33 @@ export async function askJev(question: ExtractedQuestion, apiKey: string, signal
 }
 function optionalProbability(value: unknown): number | undefined { if (value == null || value === "") return undefined; const number = Number(value); return Number.isFinite(number) ? Math.max(0, Math.min(1, number)) : undefined; }
 function finiteProbability(value: unknown): number | undefined { if (value == null || value === "") return undefined; const number = Number(value); return Number.isFinite(number) ? Math.max(0, Math.min(1, number)) : undefined; }
-async function timedFetch(url: string, init: RequestInit, signal?: AbortSignal): Promise<Response> {
-  const controller = new AbortController(), timeout = setTimeout(() => controller.abort(new DOMException("JEV 请求超时", "TimeoutError")), 30_000);
-  const abort = () => controller.abort(signal?.reason); signal?.addEventListener("abort", abort, { once: true });
-  try { return await fetch(url, { ...init, signal: controller.signal }); }
-  finally { clearTimeout(timeout); signal?.removeEventListener("abort", abort); }
+async function timedFetch(url: string, init: RequestInit, deadline: number, timeoutMs: number, signal?: AbortSignal): Promise<Response> {
+  if (signal?.aborted) throw new Error("JEV 请求已取消。");
+  const remaining = deadline - Date.now();
+  const timedOut = () => new Error(`JEV 请求超时（等待上限 ${timeoutMs / 1000} 秒）；可在设置中延长 JEV 等待上限后重试。`);
+  if (remaining <= 0) throw timedOut();
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(new DOMException("JEV 请求超时", "TimeoutError")), remaining);
+  const abort = () => controller.abort(signal?.reason);
+  signal?.addEventListener("abort", abort, { once: true });
+  try {
+    const response = await fetch(url, { ...init, signal: controller.signal });
+    // Keep the timer through the body, including error bodies and retry replies.
+    const body = await response.text();
+    if (controller.signal.aborted) throw controller.signal.reason;
+    return new Response([204, 205, 304].includes(response.status) ? null : body, { status: response.status, statusText: response.statusText, headers: response.headers });
+  } catch (error) {
+    if (signal?.aborted) throw new Error("JEV 请求已取消。");
+    if (controller.signal.aborted) throw timedOut();
+    throw error;
+  } finally { clearTimeout(timeout); signal?.removeEventListener("abort", abort); }
 }
 function delay(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) { reject(signal.reason ?? new Error("JEV 请求已取消。")); return; }
-    const timer = setTimeout(resolve, ms); signal?.addEventListener("abort", () => { clearTimeout(timer); reject(signal.reason ?? new Error("JEV 请求已取消。")); }, { once: true });
+    const abort = () => { clearTimeout(timer); reject(signal?.reason ?? new Error("JEV 请求已取消。")); };
+    const timer = setTimeout(() => { signal?.removeEventListener("abort", abort); resolve(); }, ms);
+    signal?.addEventListener("abort", abort, { once: true });
   });
 }
 

@@ -48,6 +48,15 @@ describe("storage normalization", () => {
     vi.mocked(chrome.storage.local.get).mockImplementation(async () => ({ savedSecrets: {} }));
     expect((await getSecrets()).llmApiKey).toBeUndefined();
   });
+  it("normalizes and persists JEV wait settings independently", async () => {
+    expect(normalizeSettings({}).jev.requestTimeoutSeconds).toBe(30);
+    expect(normalizeSettings({ jev: { requestTimeoutSeconds: 999 } }).jev.requestTimeoutSeconds).toBe(600);
+    expect(normalizeSettings({ jev: { requestTimeoutSeconds: -1 } }).jev.requestTimeoutSeconds).toBe(15);
+    expect(normalizeSettings({ jev: { requestTimeoutSeconds: "45" } }).jev.requestTimeoutSeconds).toBe(30);
+    const settings = normalizeSettings({ jev: { requestTimeoutSeconds: 45 } });
+    await setSettings(settings);
+    expect(chrome.storage.local.set).toHaveBeenCalledWith({ settings });
+  });
   it("migrates old timeout defaults, retains valid values and clamps malformed durations", () => {
     expect(normalizeSettings({}).llm).toMatchObject({ requestTimeoutSeconds: 180, reviewTimeoutSeconds: 20 });
     expect(normalizeSettings({ llm: { requestTimeoutSeconds: 300, reviewTimeoutSeconds: 120 } }).llm).toMatchObject({ requestTimeoutSeconds: 300, reviewTimeoutSeconds: 120 });

@@ -1,8 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
 import * as ort from "onnxruntime-web/webgpu";
-import { decodeCtc, detectFormulaLayout, mapBoxToSource, mergeOcrTiles, PaddleOcr, projectQuadPoint, sortTextBoxes, unrotateBox, type OcrResult } from "./ocr";
+import { recognitionSize, decodeCtc, detectFormulaLayout, mapBoxToSource, mergeOcrTiles, PaddleOcr, projectQuadPoint, sortTextBoxes, unrotateBox, type OcrResult } from "./ocr";
 
 describe("long screenshot OCR", () => {
+  it("preserves long code line proportions beyond 640 pixels", () => {
+    expect(recognitionSize(1200, 24)).toEqual({ width: 2400, height: 48 });
+    const extreme = recognitionSize(8000, 24);
+    expect(extreme.width).toBe(4096);
+    expect(extreme.height).toBeCloseTo(24 * 4096 / 8000, 0);
+  });
   it("reads native image tiles rather than the overview and merges their global coordinates", async () => {
     const engine = new PaddleOcr();
     const recognize = vi.spyOn(engine, "recognize").mockImplementation(async (url) => ({ text: "", confidence: .9, backend: "wasm", warnings: [], boxes: [{ x: 10, y: 20, width: 100, height: 20, confidence: .9, text: url.endsWith("first") ? "A. code" : "D. final code" }] }));

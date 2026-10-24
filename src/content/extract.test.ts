@@ -1,5 +1,5 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import { collectQuestionVisualParts, extractFromElement, extractPageQuestions, findQuestionContainer } from "./extract";
+import { beforeEach, describe, expect, it } from "vitest";
+import { extractFromElement, extractPageQuestions, findQuestionContainer } from "./extract";
 
 beforeEach(() => {
   document.body.innerHTML = `<main>
@@ -14,18 +14,6 @@ beforeEach(() => {
 });
 
 describe("DOM extraction", () => {
-  it("reads the whole image question outside the viewport without touching its DOM or scrolling", async () => {
-    document.body.innerHTML = `<section class="question"><h2>哪段代码正确？</h2><label>A.<img src="https://images.example.test/code-a.png"></label><label>B.<img src="https://images.example.test/code-b.png"></label></section>`;
-    const section = document.querySelector("section")!;
-    Object.defineProperty(section, "getBoundingClientRect", { value: () => ({ x: 0, y: -1000, width: 800, height: 5000, right: 800, bottom: 4000 }) });
-    const before = document.body.innerHTML;
-    const scroll = vi.spyOn(window, "scrollTo");
-    const parts = await collectQuestionVisualParts(section);
-    expect(parts).toEqual([{ text: "哪段代码正确？" }, { text: "A." }, { imageUrl: "https://images.example.test/code-a.png" }, { text: "B." }, { imageUrl: "https://images.example.test/code-b.png" }]);
-    expect(scroll).not.toHaveBeenCalled();
-    expect(document.body.innerHTML).toBe(before);
-    scroll.mockRestore();
-  });
   it("keeps image-only options and their printed labels for screenshot recognition", () => {
     document.body.innerHTML = `<section class="question"><h2>哪段代码可以正确排序？</h2><label><input type="radio">A.<img alt="代码选项 A"></label><label><input type="radio">B.<img alt="代码选项 B"></label></section>`;
     const [found] = extractPageQuestions();
@@ -222,11 +210,11 @@ describe("DOM extraction", () => {
     expect(question.options.map((option) => [option.label, option.text])).toEqual([["A", "2"], ["B", "3"]]);
     expect(question.questionType).toBe("multiple");
   });
-  it("marks formula text without pretending it is image semantics", () => {
+  it("keeps complete plain-text formula notation on the text path", () => {
     const element = document.querySelectorAll(".question")[0];
     element.querySelector("h2")!.textContent = "sin(x) 的值是？";
     const question = extractFromElement(element);
-    expect(question.warnings).toContain("POSSIBLE_FORMULA");
+    expect(question.warnings).not.toContain("POSSIBLE_FORMULA");
     expect(question.warnings).not.toContain("VISION_MODEL_REQUIRED");
   });
   it("detects formula markup that has no plain-text operator", () => {

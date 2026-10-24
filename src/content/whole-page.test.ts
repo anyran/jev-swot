@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { currentPageQuestion, currentPageQuestions } from "./whole-page";
+import { currentPageQuestions } from "./whole-page";
+
+const currentPageQuestion = () => currentPageQuestions()[0];
 
 beforeEach(() => {
   document.body.innerHTML = '<section class="question"><h2>哪个数字是偶数？</h2><label><input type="radio">A. 3</label><label><input type="radio">B. 4</label></section>';
@@ -22,11 +24,10 @@ describe("whole page DOM first", () => {
     document.querySelectorAll("input").forEach(input => input.remove());
     expect(currentPageQuestion()).toMatchObject({ stem: "哪个数字是偶数？", questionType: "unknown", options: [{ text: "3" }, { text: "4" }], warnings: [] });
   });
-  it.each(["missing option", "empty option text", "duplicate options", "image option", "formula", "CSS image"])("falls back to the current viewport for %s", (scenario) => {
+  it.each(["missing option", "empty option text", "image option", "formula", "CSS image"])("falls back to the current viewport for %s", (scenario) => {
     const labels = document.querySelectorAll("label");
     if (scenario === "missing option") labels[1].remove();
     if (scenario === "empty option text") labels[1].innerHTML = '<input type="radio">B.';
-    if (scenario === "duplicate options") labels[1].innerHTML = '<input type="radio">B. 3';
     if (scenario === "image option") labels[1].innerHTML = '<input type="radio">B.<img alt="4">';
     if (scenario === "formula") document.querySelector("h2")!.innerHTML = '求 x<sup>2</sup> 的值？';
     if (scenario === "CSS image") labels[1].setAttribute("style", "background-image:url(code.png)");

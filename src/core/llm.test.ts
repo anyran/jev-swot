@@ -34,6 +34,29 @@ describe("answer consistency review", () => {
     vi.stubGlobal("fetch", mock);
     return mock;
   }
+  it("caps all reconsideration rounds at one answer-plus-review deadline", async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    vi.stubGlobal("fetch", vi.fn(async (_url, init) => {
+      calls++;
+      const value = calls === 2 ? conflict : corrected;
+      if (calls <= 2) {
+        await new Promise(resolve => setTimeout(resolve, calls === 1 ? 14_000 : 4_000));
+        return response(value);
+      }
+      return new Promise<Response>((_resolve, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason), { once: true }));
+    }));
+    const pending = answerWithLlm(question, { ...settings, requestTimeoutSeconds: 15, reviewTimeoutSeconds: 5 }, "secret");
+    const assertion = expect(pending).rejects.toThrow(/已发现冲突.*20 秒/);
+    await vi.advanceTimersByTimeAsync(20_001);
+    await assertion;
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+  it("normalizes delimited labels inside arrays without guessing compact words", async () => {
+    sequence({ ...corrected, answerOptionIds: ["A、D"] }, { ...consistent, answerOptionLabels: ["D，A"] });
+    expect(await answerWithLlm({ ...question, questionType: "multiple" }, settings, "secret")).toMatchObject({ answerLabels: ["A", "D"], consistency: "checked" });
+  });
   it("reconsiders a contradictory explanation without forcing the letter to change", async () => {
     const fetchMock = sequence(draft, conflict, corrected, consistent);
     const result = await answerWithLlm(question, settings, "secret");

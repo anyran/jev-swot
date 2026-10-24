@@ -1,5 +1,5 @@
 import { PaddleOcr } from "./ocr";
-import { composeQuestionImage, cropImage, stitchScrollImages } from "./images";
+import { cropImage, stitchScrollImages } from "./images";
 import type { WorkerRequest } from "../shared/types";
 
 const engine = new PaddleOcr();
@@ -13,10 +13,6 @@ chrome.runtime.onMessage.addListener((request: WorkerRequest, _sender, sendRespo
   }
   if (request.type === "CROP_IMAGE") {
     void cropImage(request.imageDataUrl, request.rect, request.devicePixelRatio).then(sendResponse).catch((error: unknown) => sendResponse({ ok: false, message: error instanceof Error ? error.message : "截图裁切失败" }));
-    return true;
-  }
-  if (request.type === "COMPOSE_QUESTION_IMAGE") {
-    void composeQuestionImage(request.parts).then(sendResponse).catch((error: unknown) => sendResponse({ ok: false, message: error instanceof Error ? error.message : "无法读取题目原图" }));
     return true;
   }
   if (request.type === "STITCH_SCROLL_IMAGES") {

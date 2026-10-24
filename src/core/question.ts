@@ -1,16 +1,13 @@
+import { parseOptionLine, stableOptionId } from "../shared/option-lines";
+export { fallbackOptionLabel, parseOptionLine, stableOptionId } from "../shared/option-lines";
 import type { ExtractedQuestion, OcrTextBox, QuestionOption, RecognitionWarning } from "../shared/types";
 
-const OPTION_RE = /^\s*(?:(?:([A-Ha-h])(?:[.．、)）:]|\s+))|(?:([1-9]\d{0,2})[.．、)）:])|(?:([①②③④⑤⑥⑦⑧⑨])[.．、)）:]))\s*(.+)$/;
-const MARKED_OPTION_RE = /^\s*(?:\[\s*[xX✓✔]?\s*\]|[☐☑□■○●◯◉◒✓✔])\s*(?:(?:([A-Ha-h])(?:[.．、)）:]|\s+))|(?:([1-9]\d{0,2})[.．、)）:])|(?:([①②③④⑤⑥⑦⑧⑨])[.．、)）:]))?\s*(.+)$/u;
 const INLINE_OPTION_BOUNDARY_RE = /(?<![☐☑□■○●◯◉◒✓✔])\s+(?=(?:[（(]?[A-Ha-h][）)]?[.．、)）:]|[1-9]\d{0,2}[.．、)）:]|[①②③④⑤⑥⑦⑧⑨][.．、)）:]))/gu;
 const FORMULA_RE = /[∑√∫≈≠≤≥±×÷∞∂∇∈∉∝→←↔^]|[⁰¹²³⁴⁵⁶⁷⁸⁹₀₁₂₃₄₅₆₇₈₉]|\b(?:sin|cos|tan|log|ln|lim)\b|\$[^$]+\$/i;
 const DIAGRAM_RE = /(?:如图|下图|图中|曲线|折线|柱状|散点|阴影|面积|图表|统计图|几何|化学(?:结构|式)|结构式|分子|坐标(?:系|轴)?|示意图|diagram|graph|figure|chart|plot|axis|geometry|chemical\s+structure|molecule)/i;
 const MULTIPLE_RE = /(?:多选|可多选|选择所有|所有正确|select all|multiple choice)/i;
 const SINGLE_RE = /(?:单选|只能选择一项|判断题|single choice|true or false)/i;
 const RESULT_ANNOTATION_RE = /(?:(?:正确答案|参考答案|答案解析|解析|得分|得分情况|你的答案|作答结果|提交结果|判定结果|correct\s+answer|reference\s+answer|answer\s+explanation|explanation|score|your\s+answer|submission\s+result|page\s+result)\s*(?:[:：]|是|为|is|was|=)|(?:我的答案|答案|my\s+answer|answer|result)\s*[:：=])/i;
-
-export function stableOptionId(index: number): string { return `option_${index + 1}`; }
-export function fallbackOptionLabel(index: number): string { return index < 26 ? String.fromCharCode(65 + index) : String(index + 1); }
 
 /**
  * OCR engines frequently return two-column choices on one physical line, or
@@ -22,20 +19,6 @@ export function splitOptionLines(text: string): string[] {
     const parts = line.split(INLINE_OPTION_BOUNDARY_RE).map((part) => part.trim()).filter(Boolean);
     return parts.length ? parts : [line.trim()];
   }).filter(Boolean);
-}
-
-/**
- * Parse one OCR/DOM line that may carry a conventional label or a checkbox /
- * radio glyph.  A glyph without an explicit label receives the next stable
- * fallback label so the caller can still present it for human confirmation.
- */
-export function parseOptionLine(line: string, index: number): { label: string; text: string } | undefined {
-  const normalized = line.replace(/^\s*[（(]([A-Ha-h])[）)]\s*/, "$1 ");
-  const match = OPTION_RE.exec(normalized);
-  const markedMatch = match ? undefined : MARKED_OPTION_RE.exec(normalized);
-  if (match) return { label: match[1]?.toUpperCase() || match[2] || match[3]!, text: match[4] };
-  if (markedMatch) return { label: markedMatch[1]?.toUpperCase() || markedMatch[2] || markedMatch[3] || fallbackOptionLabel(index), text: markedMatch[4] };
-  return undefined;
 }
 
 export function parseQuestionText(text: string, rect = { x: 0, y: 0, width: 0, height: 0 }): ExtractedQuestion {
@@ -139,7 +122,6 @@ export function validateQuestion(question: ExtractedQuestion): string[] {
   if (question.options.some((x) => !x.label.trim())) errors.push("选项标签不能为空");
   if (new Set(question.options.map((x) => x.label.trim().toLocaleUpperCase())).size !== question.options.length) errors.push("选项标签重复");
   if (question.options.some((x) => !x.text.trim())) errors.push("选项内容不能为空");
-  if (new Set(question.options.map((x) => x.text.trim().toLocaleLowerCase())).size !== question.options.length) errors.push("选项内容重复");
   return errors;
 }
 

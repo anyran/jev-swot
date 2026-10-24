@@ -258,6 +258,27 @@ describe("compact answer summary", () => {
     close(overlay);
   });
 
+  it("loads deferred OCR details even when a preliminary question is present", () => {
+    const loadDetails = vi.fn();
+    const overlay = new ResultOverlay(vi.fn(), vi.fn(), vi.fn(), vi.fn(), loadDetails);
+    overlay.show({ ok: true, question, directAnswer: { answerOptionIds: [], answerLabels: ["B"], explanation: "参考", knowledgePoints: [], uncertainty: "低", model: "test" }, detailToken: "ocr-token" });
+    toggleDetails(overlay);
+    expect(loadDetails).toHaveBeenCalledWith("ocr-token");
+    overlay.progress("正在按 OCR 行证据整理题目…");
+    expect(shadow(overlay).querySelector("[role=status]")?.getAttribute("title")).toContain("OCR 行证据");
+    expect(shadow(overlay).querySelector("section")?.textContent).toBe("×");
+    overlay.dismiss();
+  });
+  it("uses the shared checkbox option parser after manual correction", () => {
+    const retry = vi.fn(), overlay = new ResultOverlay(retry, vi.fn(), vi.fn(), vi.fn());
+    overlay.show({ ok: false, question, code: "QUESTION_INCOMPLETE", message: "校正", recoverable: true });
+    toggleDetails(overlay);
+    const input = shadow(overlay).querySelector<HTMLTextAreaElement>("#options")!;
+    input.value = "☐ A. 3\n☑ B. 4";
+    shadow(overlay).querySelector<HTMLButtonElement>('[data-action="retry"]')!.click();
+    expect(retry).toHaveBeenCalledWith(expect.objectContaining({ options: [{ id: "option_1", label: "A", text: "3" }, { id: "option_2", label: "B", text: "4" }] }));
+    overlay.dismiss();
+  });
   it("loads question details only after opening a vision answer", () => {
     const loadDetails = vi.fn();
     const overlay = new ResultOverlay(vi.fn(), vi.fn(), vi.fn(), vi.fn(), loadDetails);

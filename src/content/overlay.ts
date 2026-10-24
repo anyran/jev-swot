@@ -1,6 +1,6 @@
+import { fallbackOptionLabel, parseOptionLine } from "../shared/option-lines";
 import type { DirectAnswerResult, ExtractedQuestion, HintStyle, ProbabilityResult, RecognitionPreview, WorkerResponse } from "../shared/types";
 
-function fallbackOptionLabel(index: number): string { return index < 26 ? String.fromCharCode(65 + index) : String(index + 1); }
 export interface AnswerSummary { label: string; uncertain: boolean; detail: string }
 export function summarizeAnswer(probability: ProbabilityResult): AnswerSummary {
   const sorted = [...probability.options].sort((a, b) => b.probability - a.probability);
@@ -107,13 +107,13 @@ export class ResultOverlay {
     this.show(response);
   }
   directLoading(question: ExtractedQuestion) { this.requestQuestion = question; this.requestKind = "direct"; this.question = question; this.probability = undefined; this.directResult = undefined; this.failure = undefined; this.preview = undefined; this.detailToken = undefined; this.diagnostic = undefined; this.detailsLoaded = true; this.expanded = false; this.progress("正在请求普通模型答题…"); }
-  progress(_message: string) { this.render("", true); }
+  progress(message: string) { this.render("", true); const status = this.root.querySelector("[role=status]"); status?.setAttribute("aria-label", message || "正在识别详情…"); status?.setAttribute("title", message || "正在识别详情…"); }
   show(response: WorkerResponse) {
     if (response.question) this.question = response.question;
     if (response.preview) this.preview = response.preview;
     if (response.ok && response.detailToken) this.detailToken = response.detailToken;
     if (response.ok && response.diagnostic) this.diagnostic = response.diagnostic;
-    if (response.question) this.detailsLoaded = true;
+    if (response.ok) this.detailsLoaded = !!response.question && !response.detailToken;
     this.failure = undefined;
     if (!response.ok) {
       this.directResult = undefined;
@@ -315,7 +315,7 @@ export class ResultOverlay {
     if (!this.question) return;
     const stem = (this.root.querySelector("#stem") as HTMLTextAreaElement).value.trim();
     const lines = (this.root.querySelector("#options") as HTMLTextAreaElement).value.split("\n").map((x) => x.trim()).filter(Boolean);
-    const options = lines.map((line, i) => { const m = /^([A-Ha-h]|[1-9]\d{0,2}|[①-⑨])[.、)）:]?\s*(.*)$/.exec(line); return { id: `option_${i + 1}`, label: m?.[1]?.toUpperCase() ?? fallbackOptionLabel(i), text: m?.[2] || line }; });
+    const options = lines.map((line, i) => ({ id: `option_${i + 1}`, ...(parseOptionLine(line, i) ?? { label: fallbackOptionLabel(i), text: line }) }));
     const context = (this.root.querySelector("#context") as HTMLTextAreaElement).value.trim();
     const q: ExtractedQuestion = { ...this.question, source: "user-edited", stem, options, context, questionType: (this.root.querySelector("#type") as HTMLSelectElement).value as ExtractedQuestion["questionType"], recognitionConfidence: 1, warnings: [] };
     this.retry(q);

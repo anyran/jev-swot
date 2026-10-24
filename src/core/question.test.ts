@@ -39,9 +39,9 @@ describe("question parsing", () => {
     q.options[1].label = "a";
     expect(validateQuestion(q)).toContain("选项标签重复");
   });
-  it("rejects duplicate option text", () => {
+  it("permits identical text under distinct option labels", () => {
     const q = parseQuestionText("题目\nA. 正确\nB. 正确");
-    expect(validateQuestion(q)).toContain("选项内容重复");
+    expect(validateQuestion(q)).not.toContain("选项内容重复");
   });
   it("infers explicit multiple-choice instructions", () => expect(parseQuestionText("多选题：选择所有正确项\nA. 一\nB. 二").questionType).toBe("multiple"));
   it("repairs isolated A/4 confusion only in a mixed alphabetic label sequence", () => {

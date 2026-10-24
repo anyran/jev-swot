@@ -1,15 +1,15 @@
 import { askJev } from "../core/typesafe";
 import { AnswerConsistencyError, LlmError, LlmOutputError, LlmTimeoutError, answerWithLlm, answerWithRawText, answerWithVision, directAnswerFromLabels, explainAnswer, recognizeWithVision, streamExplanation, structureOcrText } from "../core/llm";
-import { hasQuestionTextConflict, parseQuestionText, requiresRecognitionFallback, sanitizeDomQuestion, validateQuestion } from "../core/question";
+import { groupOcrBoxes, hasQuestionTextConflict, parseOptionLine, parseQuestionText, requiresRecognitionFallback, sanitizeDomQuestion, validateQuestion } from "../core/question";
 import { hasOcrBoundaryEvidence, hasStructuredQuestionFields, normalizeParsed } from "../core/recognition";
 import { getSecrets, getSettings, getVisionUploadOrigins, setSecrets, setVisionUploadOrigin, websiteOrigin } from "../shared/storage";
-import type { DirectAnswerResult, EmbeddedFrameScanResult, ExtractedQuestion, OcrTextBox, RecognitionPreview, VisionImage, WorkerRequest, WorkerResponse } from "../shared/types";
+import type { DirectAnswerResult, ExtractedQuestion, OcrTextBox, RecognitionPreview, VisionImage, WorkerRequest, WorkerResponse } from "../shared/types";
 import { activateCurrentTab, type ActivationType } from "./activation";
 import { whileWorkerActive } from "./keep-alive";
 import { testModelConnections } from "./connection-tests";
+import { DetailCache } from "./detail-cache";
 
 const activeRequests = new Map<string, AbortController>();
-const activeFrameScans = new Map<string, { tabId: number; frameIds: Set<number>; cancelled: boolean }>();
 type PendingDetails = {
   kind: "vision" | "ocr";
   imageDataUrl: string;
@@ -20,9 +20,8 @@ type PendingDetails = {
   directAnswer: DirectAnswerResult;
   ocrText?: string;
   ocrBoxes?: OcrTextBox[];
-  expiresAt: number;
 };
-const pendingDetails = new Map<string, PendingDetails>();
+const pendingDetails = new DetailCache<PendingDetails>();
 const PAGE_ORIGINS = ["http://*/*", "https://*/*"] as const;
 const CONTENT_SCRIPT_ID = "jev-swot-content";
 
@@ -131,7 +130,7 @@ async function unregisterPersistentContentScript(): Promise<void> {
 }
 
 chrome.runtime.onMessage.addListener((request: WorkerRequest, sender, sendResponse) => {
-  if (request.type === "OCR" || request.type === "CROP_IMAGE" || request.type === "CANCEL_OCR" || request.type === "COMPOSE_QUESTION_IMAGE" || request.type === "STITCH_SCROLL_IMAGES") return false;
+  if (request.type === "OCR" || request.type === "CROP_IMAGE" || request.type === "CANCEL_OCR" || request.type === "STITCH_SCROLL_IMAGES") return false;
   void whileWorkerActive(() => handle(request, sender)).then(sendResponse).catch((error: unknown) => sendResponse(failure(error)));
   return true;
 });
@@ -142,7 +141,7 @@ chrome.runtime.onConnect.addListener((port) => {
   port.onMessage.addListener((message: { question: ExtractedQuestion; probability: import("../shared/types").ProbabilityResult }) => {
     void whileWorkerActive(async () => {
       const settings = await getSettings(), secrets = await getSecrets();
-      const host = port.sender?.tab?.url ? new URL(port.sender.tab.url).hostname : "";
+      const host = safeHostname(port.sender?.tab?.url ?? port.sender?.url ?? "");
       if (hostDisabled(host, settings.disabledHosts)) { port.postMessage({ type: "error", message: "做题 Jev 已在此站点禁用。" }); return; }
       if (!secrets.llmApiKey) throw new Error("请先在设置页填写普通模型 API Key。");
       await streamExplanation(message.question, message.probability, settings.llm, secrets.llmApiKey, (chunk) => port.postMessage({ type: "chunk", chunk }), controller.signal);
@@ -151,21 +150,12 @@ chrome.runtime.onConnect.addListener((port) => {
   });
 });
 
-async function handle(request: Exclude<WorkerRequest, { type: "OCR" | "CROP_IMAGE" | "CANCEL_OCR" | "COMPOSE_QUESTION_IMAGE" | "STITCH_SCROLL_IMAGES" }>, sender: chrome.runtime.MessageSender): Promise<WorkerResponse> {
+export async function handle(request: Exclude<WorkerRequest, { type: "OCR" | "CROP_IMAGE" | "CANCEL_OCR" | "STITCH_SCROLL_IMAGES" }>, sender: chrome.runtime.MessageSender): Promise<WorkerResponse> {
   if (request.type === "START_TOP_PAGE_SCAN") {
     if (sender.tab?.id == null) return { ok: false, code: "FRAME_SCAN_UNAVAILABLE", message: "无法确认当前网页标签页。", recoverable: true };
     if (sender.frameId !== 0) {
       try { await chrome.tabs.sendMessage(sender.tab.id, { type: "START_PAGE_SCAN" }, { frameId: 0 }); }
       catch { return { ok: false, code: "FRAME_SCAN_UNAVAILABLE", message: "无法在主网页中启动整页扫描。", recoverable: true }; }
-    }
-    return { ok: true };
-  }
-  if (request.type === "CANCEL_EMBEDDED_FRAME_SCAN") {
-    const scan = activeFrameScans.get(request.requestId);
-    if (scan) {
-      scan.cancelled = true;
-      await Promise.all([...scan.frameIds].map((frameId) => chrome.tabs.sendMessage(scan.tabId, { type: "CANCEL_EMBEDDED_FRAME", requestId: request.requestId }, { frameId }).catch(() => undefined)));
-      activeFrameScans.delete(request.requestId);
     }
     return { ok: true };
   }
@@ -187,68 +177,17 @@ async function handle(request: Exclude<WorkerRequest, { type: "OCR" | "CROP_IMAG
     await setVisionUploadOrigin(request.origin, false);
     return { ok: true };
   }
-  if (request.type === "SCAN_EMBEDDED_FRAMES") {
-    const tabId = sender.tab?.id;
-    if (tabId == null || sender.frameId !== 0) return { ok: false, code: "FRAME_SCAN_UNAVAILABLE", message: "只能从当前网页主框架启动嵌入内容扫描。", recoverable: true };
-    const scan = { tabId, frameIds: new Set<number>(), cancelled: false };
-    activeFrameScans.set(request.requestId, scan);
-    try {
-      const settings = await getSettings();
-      const pageHost = sender.tab?.url ? safeHostname(sender.tab.url) : "";
-      if (hostDisabled(pageHost, settings.disabledHosts)) return { ok: false, code: "SITE_DISABLED", message: "做题 Jev 已在此站点禁用。", recoverable: true };
-      const injected = await chrome.scripting.executeScript({
-        target: { tabId, allFrames: true },
-        func: (): { url: string; childFrameCount: number } => ({ url: location.href, childFrameCount: document.querySelectorAll("iframe,frame").length })
-      });
-      const frameTargets = injected.filter(({ frameId }) => frameId !== 0).map(({ frameId, result }) => ({
-        frameId,
-        url: result?.url,
-        childFrameCount: result?.childFrameCount
-      }));
-      for (const { frameId } of frameTargets) scan.frameIds.add(frameId);
-      if (scan.cancelled) {
-        await Promise.all([...scan.frameIds].map((frameId) => chrome.tabs.sendMessage(tabId, { type: "CANCEL_EMBEDDED_FRAME", requestId: request.requestId }, { frameId }).catch(() => undefined)));
-        return { ok: true, frames: [] };
-      }
-      const frames: EmbeddedFrameScanResult[] = await Promise.all(frameTargets.map(async ({ frameId, url }) => {
-        try {
-          try { await chrome.tabs.sendMessage(tabId, { type: "PING" }, { frameId }); }
-          catch {
-            // A newly granted permission does not retroactively inject into an
-            // already open subframe. Inject only missing frame instances.
-            await chrome.scripting.executeScript({ target: { tabId, frameIds: [frameId] }, files: ["assets/content.js"] });
-          }
-          const response = await chrome.tabs.sendMessage(tabId, { type: "SCAN_EMBEDDED_FRAME", requestId: request.requestId }, { frameId }) as {
-            ok?: boolean; questions?: ExtractedQuestion[]; visualParts?: EmbeddedFrameScanResult["visualParts"]; warning?: string; message?: string;
-          };
-          return { frameId, url, ok: response?.ok === true, questions: response?.questions, visualParts: response?.visualParts, warning: response?.warning, message: response?.message };
-        } catch (error) {
-          return { frameId, url, ok: false, message: `该框架暂不可读取（${messageOf(error)}）。` };
-        }
-      }));
-      if (scan.cancelled) return { ok: true, frames: [] };
-      const expectedFrames = injected.reduce((total, { result }) => total + (result?.childFrameCount ?? 0), 0);
-      if (expectedFrames > frameTargets.length) {
-        frames.push({ frameId: -1, ok: false, message: "部分嵌套框架未能注入扫描脚本；其题目可能未纳入结果。" });
-      }
-      return { ok: true, frames };
-    } catch (error) {
-      return { ok: false, code: "FRAME_SCAN_UNAVAILABLE", message: `浏览器未允许检查嵌入框架（${messageOf(error)}）。`, recoverable: true };
-    } finally {
-      if (activeFrameScans.get(request.requestId) === scan) activeFrameScans.delete(request.requestId);
-    }
-  }
+
   const settings = await getSettings();
   const secrets = await getSecrets();
   if (request.type === "STITCH_SCROLL_CAPTURE") {
-    if (hostDisabled(sender.tab?.url ? new URL(sender.tab.url).hostname : "", settings.disabledHosts)) return { ok: false, code: "SITE_DISABLED", message: "该网站已禁用。", recoverable: true };
+    if (hostDisabled(safeHostname(sender.tab?.url ?? sender.url ?? ""), settings.disabledHosts)) return { ok: false, code: "SITE_DISABLED", message: "该网站已禁用。", recoverable: true };
     await ensureOffscreen();
     return await chrome.runtime.sendMessage({ ...request, type: "STITCH_SCROLL_IMAGES" });
   }
   if (request.type === "CAPTURE_VISIBLE_TAB") {
     const tab = sender.tab;
     if (tab?.id == null || tab.windowId == null || !tab.url) return { ok: false, code: "PAGE_CAPTURE_UNAVAILABLE", message: "无法确认当前网页标签页，未截取页面。", recoverable: true };
-    let origin: string;
     try {
       const pageUrl = new URL(tab.url);
       if (pageUrl.protocol === "file:") {
@@ -261,9 +200,8 @@ async function handle(request: Exclude<WorkerRequest, { type: "OCR" | "CROP_IMAG
             recoverable: true
           };
         }
-        origin = "file:///";
       } else if (pageUrl.protocol === "http:" || pageUrl.protocol === "https:") {
-        origin = `${pageUrl.origin}/*`;
+        // HTTP(S) capture permission is supplied by the user gesture.
       } else {
         throw new Error("unsupported scheme");
       }
@@ -291,16 +229,16 @@ async function handle(request: Exclude<WorkerRequest, { type: "OCR" | "CROP_IMAG
   }
   if (request.type === "TEST_CONNECTIONS") {
     const diagnostic = await testModelConnections(settings, secrets, request.imageDataUrl,
-      (vision, structured) => cacheCapabilities(settings.llm, secrets, vision, structured));
+      (vision, structured) => cacheCapabilities(settings.llm, vision, structured));
     return { ok: true, diagnostic };
   }
   if (request.type === "LOAD_DETAILS") {
-    const host = sender.tab?.url ? new URL(sender.tab.url).hostname : "";
+    const host = safeHostname(sender.tab?.url ?? sender.url ?? "");
     if (hostDisabled(host, settings.disabledHosts)) return { ok: false, code: "SITE_DISABLED", message: "做题 Jev 已在此站点禁用。", recoverable: true };
     const pending = pendingDetails.get(request.detailToken);
-    if (!pending || pending.expiresAt < Date.now()) {
+    if (!pending) {
       pendingDetails.delete(request.detailToken);
-      return { ok: false, code: "DETAILS_EXPIRED", message: "识别详情已过期，请重新分析题目。", recoverable: true };
+      return { ok: false, code: "DETAILS_EXPIRED", message: "识别详情已过期或因缓存容量限制被回收，请重新分析题目。", recoverable: true };
     }
     if (!secrets.llmApiKey) return { ok: false, code: "LLM_KEY_MISSING", message: "请先在设置页填写普通模型 API Key，才能读取题干和候选项详情。", recoverable: true };
     const controller = new AbortController(); activeRequests.set(request.requestId, controller);
@@ -310,15 +248,17 @@ async function handle(request: Exclude<WorkerRequest, { type: "OCR" | "CROP_IMAG
       let question: ExtractedQuestion;
       let preview: RecognitionPreview;
       if (pending.kind === "vision") {
+        sendProgress(sender, request.requestId, "vision", "正在识别详情中的题干和候选项…");
         const parsed = await recognizeWithVision(pending.visionImages ?? pending.imageDataUrl, llm, secrets.llmApiKey, controller.signal);
-        await cacheCapabilities(settings.llm, secrets, "supported", parsed.structuredOutputDetected);
+        await cacheCapabilities(settings.llm, "supported", parsed.structuredOutputDetected);
         if (!hasStructuredQuestionFields(parsed)) throw new LlmError("视觉模型没有返回完整题目结构。", undefined, false, false);
         question = normalizeParsed(parsed, pending.baseQuestion, "vision", 0.9);
         preview = { imageDataUrl: pending.imageDataUrl, width: pending.width, height: pending.height, boxes: [], excludedText: parsed.ignoredText?.trim() || undefined };
       } else {
+        sendProgress(sender, request.requestId, "ocr-running", "正在按 OCR 行证据整理题干和候选项…");
         const ocrBoxes = pending.ocrBoxes ?? [];
         const structured = await structureOcrText(pending.ocrText ?? "", llm, secrets.llmApiKey, controller.signal, ocrBoxes);
-        await cacheCapabilities(settings.llm, secrets, undefined, structured.structuredOutputDetected);
+        await cacheCapabilities(settings.llm, undefined, structured.structuredOutputDetected);
         question = normalizeParsed(structured, pending.baseQuestion, "local-ocr", pending.baseQuestion.recognitionConfidence, ocrBoxes);
         if (!hasStructuredQuestionFields(structured, true) || !hasOcrBoundaryEvidence(structured, ocrBoxes)) question.warnings = [...new Set([...question.warnings, "STRUCTURE_REVIEW_REQUIRED"])] as ExtractedQuestion["warnings"];
         attachOcrRects(question, ocrBoxes, pending.baseQuestion.sourceRect, pending.width, pending.height);
@@ -332,13 +272,13 @@ async function handle(request: Exclude<WorkerRequest, { type: "OCR" | "CROP_IMAG
     } finally { activeRequests.delete(request.requestId); }
   }
   if (request.type === "EXPLAIN") {
-    const host = sender.tab?.url ? new URL(sender.tab.url).hostname : "";
+    const host = safeHostname(sender.tab?.url ?? sender.url ?? "");
     if (hostDisabled(host, settings.disabledHosts)) return { ok: false, code: "SITE_DISABLED", message: "做题 Jev 已在此站点禁用。", recoverable: true };
     if (!secrets.llmApiKey) return { ok: false, code: "LLM_KEY_MISSING", message: "请先在设置页填写普通模型 API Key。", recoverable: true };
     return { ok: true, explanation: await explainAnswer(request.question, request.probability, settings.llm, secrets.llmApiKey) };
   }
   if (request.type === "DIRECT_ANSWER") {
-    const host = sender.tab?.url ? new URL(sender.tab.url).hostname : "";
+    const host = safeHostname(sender.tab?.url ?? sender.url ?? "");
     if (hostDisabled(host, settings.disabledHosts)) {
       return { ok: false, code: "SITE_DISABLED", message: "做题 Jev 已在此站点禁用。", recoverable: true };
     }
@@ -356,7 +296,7 @@ async function handle(request: Exclude<WorkerRequest, { type: "OCR" | "CROP_IMAG
       return { ok: false, code: controller.signal.aborted ? "CANCELLED" : error instanceof LlmTimeoutError ? "MODEL_TIMEOUT" : "DIRECT_ANSWER_FAILED", message: controller.signal.aborted ? "已取消普通模型答题。" : messageOf(error), recoverable: true, question: request.question };
     } finally { activeRequests.delete(request.requestId); }
   }
-  const host = sender.tab?.url ? new URL(sender.tab.url).hostname : "";
+  const host = safeHostname(sender.tab?.url ?? sender.url ?? "");
   if (hostDisabled(host, settings.disabledHosts)) {
     return { ok: false, code: "SITE_DISABLED", message: "做题 Jev 已在此站点禁用。", recoverable: true };
   }
@@ -375,32 +315,13 @@ async function handle(request: Exclude<WorkerRequest, { type: "OCR" | "CROP_IMAG
       }
       const websiteAllowed = !!origin && (await getVisionUploadOrigins()).includes(origin);
       if (canUseVision && settings.confirmVisionUpload && !request.visionConsent && !websiteAllowed) {
-        return { ok: false, code: "VISION_CONSENT_REQUIRED", message: request.visualParts ? "这道题含图片内容。是否允许将题目原图和选项标签发送给你配置的视觉模型？" : "DOM 无法完整提取这道题。是否允许将这道题的截图发送给你配置的视觉模型？", recoverable: true };
+        return { ok: false, code: "VISION_CONSENT_REQUIRED", message: "DOM 无法完整提取这道题。是否允许将这道题的截图发送给你配置的视觉模型？", recoverable: true };
       }
-      sendProgress(sender, request.requestId, "capture", request.visualParts ? "正在后台读取题目原图…" : "正在准备题目截图…");
+      sendProgress(sender, request.requestId, "capture", "正在准备题目截图…");
       let screenshot: string;
-      let screenshotRect = request.screenshotRect;
-      let screenshotDpr = request.devicePixelRatio ?? 1;
-      try {
-        if (request.visualParts) {
-          await ensureOffscreen();
-          const composed = await chrome.runtime.sendMessage({ type: "COMPOSE_QUESTION_IMAGE", parts: request.visualParts });
-          if (composed?.ok) {
-            screenshot = composed.imageDataUrl;
-            screenshotRect = { x: 0, y: 0, width: composed.width, height: composed.height };
-            screenshotDpr = 1;
-          } else {
-            if (!request.viewportFallback) throw new Error(composed?.message ?? "无法读取题目原图");
-            sendProgress(sender, request.requestId, "capture", "原图无法读取，正在截取当前可见题目…");
-            const visible = await captureReadOnlyQuestion(sender, request.requestId, controller.signal);
-            screenshot = visible.imageDataUrl;
-            screenshotRect = visible.rect;
-            screenshotDpr = visible.devicePixelRatio;
-          }
-        } else screenshot = request.screenshot ?? await capture(sender.tab?.windowId);
-      }
-      catch (error) { throw new CaptureError(request.visualParts ? `原图读取失败：${messageOf(error)}` : "无法从当前页面读取截图。请确认当前网页权限已启用，或重新使用框选快捷键选择题目。", error); }
-      const recognized = await recognizeFallback(question, screenshot, screenshotDpr, settings, secrets, request.requestId, controller.signal, request.visionConsent !== "deny", (stage, message) => sendProgress(sender, request.requestId, stage, message), screenshotRect, request.screenshotTiles);
+      try { screenshot = request.screenshot ?? await capture(sender.tab?.windowId); }
+      catch (error) { throw new CaptureError("无法从当前页面读取截图。请确认当前网页权限已启用，或重新使用框选快捷键选择题目。", error); }
+      const recognized = await recognizeFallback(question, screenshot, request.devicePixelRatio ?? 1, settings, secrets, request.requestId, controller.signal, request.visionConsent !== "deny", (stage, message) => sendProgress(sender, request.requestId, stage, message), request.screenshotRect, request.screenshotTiles);
       question = recognized.question; preview = recognized.preview;
       if (recognized.directAnswer) {
         return { ok: true, directAnswer: recognized.directAnswer, detailToken: recognized.detailToken, diagnostic: recognized.diagnostic };
@@ -467,14 +388,8 @@ async function recognizeFallback(base: ExtractedQuestion, screenshot: string, de
   if (allowVision && secrets.llmApiKey && settings.llm.vision !== "unsupported" && (settings.llm.vision === "supported" || capabilities.visionDetected !== "unsupported")) {
     progress("vision", "正在让视觉模型直接判断可能答案…");
     try {
-      let answer: import("../core/llm").VisionDirectAnswerResult;
-      try { answer = await answerWithVision(visionImages, llm, secrets.llmApiKey, signal); }
-      catch (error) {
-        if (signal.aborted) throw error;
-        if (error instanceof LlmTimeoutError || !(error instanceof LlmError) || !error.retryable) throw error;
-        answer = await answerWithVision(visionImages, llm, secrets.llmApiKey, signal);
-      }
-      await cacheCapabilities(settings.llm, secrets, "supported", answer.structuredOutputDetected);
+      const answer = await answerWithVision(visionImages, llm, secrets.llmApiKey, signal);
+      await cacheCapabilities(settings.llm, "supported", answer.structuredOutputDetected);
       if (signal.aborted) throw new Error("识别请求已取消。");
       // The first visual request is intentionally answer-first.  It only
       // needs a reliable answer label and explanation; detailed question
@@ -486,7 +401,7 @@ async function recognizeFallback(base: ExtractedQuestion, screenshot: string, de
       if (signal.aborted) throw error;
       if (error instanceof AnswerConsistencyError || error instanceof LlmOutputError || error instanceof LlmTimeoutError) throw error;
       if ((error as Error & { unsupportedVision?: boolean }).unsupportedVision) {
-        await cacheCapabilities(settings.llm, secrets, "unsupported");
+        await cacheCapabilities(settings.llm, "unsupported");
         visionFallbackWarning = "VISION_MODEL_UNSUPPORTED";
       } else visionFallbackWarning = "VISION_SERVICE_UNAVAILABLE";
     }
@@ -517,7 +432,7 @@ async function recognizeFallback(base: ExtractedQuestion, screenshot: string, de
   if (secrets.llmApiKey) {
     try {
       const structured = await structureOcrText(ocr.text, llm, secrets.llmApiKey, signal, ocr.boxes ?? []);
-      await cacheCapabilities(settings.llm, secrets, undefined, structured.structuredOutputDetected);
+      await cacheCapabilities(settings.llm, undefined, structured.structuredOutputDetected);
       excludedText = typeof structured.ignoredText === "string" ? structured.ignoredText.trim() : "";
       parsed = normalizeParsed(structured, parsed, "local-ocr", ocr.confidence, ocr.boxes ?? []);
       if (!hasStructuredQuestionFields(structured, true) || !hasOcrBoundaryEvidence(structured, ocr.boxes ?? [])) parsed.warnings.push("STRUCTURE_REVIEW_REQUIRED");
@@ -537,19 +452,12 @@ async function answerConfirmedQuestion(question: ExtractedQuestion, settings: Aw
   if (!secrets.llmApiKey) throw new LlmError("请先在设置页填写普通模型 API Key。", undefined, false, false);
   const llm = effectiveLlm(settings.llm, currentCapabilities(settings.llm, secrets));
   const directAnswer = await answerWithLlm(question, llm, secrets.llmApiKey, signal);
-  await cacheCapabilities(settings.llm, secrets, undefined, directAnswer.structuredOutputDetected);
+  await cacheCapabilities(settings.llm, undefined, directAnswer.structuredOutputDetected);
   return directAnswer;
 }
 
-function rememberDetails(details: Omit<PendingDetails, "expiresAt">): string {
-  const token = crypto.randomUUID();
-  const expiresAt = Date.now() + 10 * 60 * 1000;
-  pendingDetails.set(token, { ...details, expiresAt });
-  setTimeout(() => {
-    const current = pendingDetails.get(token);
-    if (current?.expiresAt === expiresAt) pendingDetails.delete(token);
-  }, 10 * 60 * 1000);
-  return token;
+function rememberDetails(details: PendingDetails): string {
+  return pendingDetails.add(details);
 }
 
 function remapDirectAnswer(question: ExtractedQuestion, answer: DirectAnswerResult): DirectAnswerResult {
@@ -560,11 +468,18 @@ function remapDirectAnswer(question: ExtractedQuestion, answer: DirectAnswerResu
   }
 }
 
-function attachOcrRects(question: ExtractedQuestion, boxes: Array<{ x: number; y: number; width: number; height: number; text: string; confidence: number }>, sourceRect: ExtractedQuestion["sourceRect"], cropWidth: number, cropHeight: number) {
+export function attachOcrRects(question: ExtractedQuestion, boxes: Array<{ x: number; y: number; width: number; height: number; text: string; confidence: number }>, sourceRect: ExtractedQuestion["sourceRect"], cropWidth: number, cropHeight: number) {
   const scaleX = sourceRect.width / Math.max(1, cropWidth), scaleY = sourceRect.height / Math.max(1, cropHeight);
+  const normalized = (text: string) => text.normalize("NFKC").replace(/\s+/g, "").toLowerCase();
+  const lines = groupOcrBoxes(boxes);
   for (const option of question.options) {
-    const box = boxes.find((candidate) => candidate.text.includes(option.text) || option.text.includes(candidate.text));
-    if (!box) continue;
+    const matches = lines.filter(line => {
+      const parsed = parseOptionLine(line.text, 0);
+      return parsed && normalized(parsed.label) === normalized(option.label) && normalized(parsed.text) === normalized(option.text);
+    });
+    // Ambiguous/partial OCR rows must not highlight an unrelated page region.
+    if (matches.length !== 1) continue;
+    const box = matches[0];
     option.confidence = box.confidence;
     option.sourceRect = { x: sourceRect.x + box.x * scaleX, y: sourceRect.y + box.y * scaleY, width: box.width * scaleX, height: box.height * scaleY };
   }
@@ -583,43 +498,6 @@ async function capture(windowId?: number): Promise<string> {
     lastNativeCaptureAt = Date.now();
     return await (windowId == null ? chrome.tabs.captureVisibleTab({ format: "png" }) : chrome.tabs.captureVisibleTab(windowId, { format: "png" }));
   } finally { release(); }
-}
-let viewportCaptureQueue = Promise.resolve();
-let lastViewportCaptureAt = 0;
-async function captureReadOnlyQuestion(sender: chrome.runtime.MessageSender, requestId: string, signal: AbortSignal) {
-  const previous = viewportCaptureQueue;
-  let release!: () => void;
-  viewportCaptureQueue = new Promise<void>((resolve) => { release = resolve; });
-  await previous;
-  const tab = sender.tab;
-  let prepared = false;
-  try {
-    if (signal.aborted) throw new Error("已取消识别。");
-    if (tab?.id == null || tab.windowId == null || sender.frameId !== 0) throw new Error("无法对当前题目进行准确截图。");
-    const active = await chrome.tabs.query({ active: true, windowId: tab.windowId });
-    if (active[0]?.id !== tab.id) throw new Error("当前标签页已切换，未截图。请回到题目页重试。");
-    const pending = await chrome.tabs.sendMessage(tab.id, { type: "PREPARE_VIEWPORT_CAPTURE", requestId }, { frameId: 0 });
-    if (!pending?.ok) throw new Error(pending?.message ?? "无法截取完整题目。");
-    prepared = true;
-    const elapsed = Date.now() - lastViewportCaptureAt;
-    if (elapsed < 520) await new Promise((resolve) => setTimeout(resolve, 520 - elapsed));
-    if (signal.aborted) throw new Error("已取消识别。");
-    const beforeCapture = await chrome.tabs.query({ active: true, windowId: tab.windowId });
-    if (beforeCapture[0]?.id !== tab.id) throw new Error("当前标签页已切换，未截图。请回到题目页重试。");
-    let imageDataUrl: string;
-    try { imageDataUrl = await capture(tab.windowId); }
-    catch { throw new Error("浏览器需要当前页临时截图权限。请点击扩展图标或使用浏览器快捷键后重试；无需滚动页面。"); }
-    lastViewportCaptureAt = Date.now();
-    const finished = await chrome.tabs.sendMessage(tab.id, { type: "FINISH_VIEWPORT_CAPTURE", requestId }, { frameId: 0 });
-    prepared = false;
-    if (!finished?.ok) throw new Error(finished?.message ?? "截图期间题目发生变化，请重试。");
-    const afterCapture = await chrome.tabs.query({ active: true, windowId: tab.windowId });
-    if (afterCapture[0]?.id !== tab.id) throw new Error("截图期间标签页已切换，未发送图像。请重试。");
-    return { imageDataUrl, rect: pending.rect as import("../shared/types").DOMRectLike, devicePixelRatio: pending.devicePixelRatio as number };
-  } finally {
-    if (prepared && tab?.id != null) await chrome.tabs.sendMessage(tab.id, { type: "FINISH_VIEWPORT_CAPTURE", requestId }, { frameId: 0 }).catch(() => undefined);
-    release();
-  }
 }
 async function ensureOffscreen(): Promise<void> {
   if (await hasOffscreenDocument()) return;
@@ -670,7 +548,7 @@ function safeHostname(value: string): string {
 function currentCapabilities(settings: import("../shared/types").LLMSettings, secrets: Awaited<ReturnType<typeof getSecrets>>) {
   return secrets.capabilityKey === capabilityKey(settings) ? secrets : { ...secrets, visionDetected: undefined, structuredOutputDetected: undefined };
 }
-async function cacheCapabilities(settings: import("../shared/types").LLMSettings, secrets: Awaited<ReturnType<typeof getSecrets>>, vision?: "supported" | "unsupported", structuredOutput?: "supported" | "unsupported") {
+async function cacheCapabilities(settings: import("../shared/types").LLMSettings, vision?: "supported" | "unsupported", structuredOutput?: "supported" | "unsupported") {
   if (!vision && !structuredOutput) return;
   const latest = await getSecrets();
   const next = { ...latest, capabilityKey: capabilityKey(settings) };

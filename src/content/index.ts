@@ -151,7 +151,7 @@ function initializeContent() {
       const requestId = crypto.randomUUID();
       batch.requests.set(requestId, index);
       batch.results.setProgress(index, "正在分析文本题…");
-      const response = await sendWorkerMessage({ type: "ANALYZE", requestId, question: questions[index], captureAuthorized: false }).catch(error => ({ ok: false, code: "UNEXPECTED", message: runtimeErrorMessage(error), recoverable: true })) as WorkerResponse;
+      const response = await sendWorkerMessage({ type: "ANALYZE", requestId, question: questions[index], captureAuthorized: true }).catch(error => ({ ok: false, code: "UNEXPECTED", message: runtimeErrorMessage(error), recoverable: true })) as WorkerResponse;
       batch.requests.delete(requestId);
       if (!batch.cancelled) batch.results.setResult(index, response);
     };

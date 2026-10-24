@@ -1,3 +1,4 @@
+import { sanitizeDomQuestion } from "../core/question";
 import type { DOMRectLike, ExtractedQuestion } from "../shared/types";
 import { extractFromElement, extractPageQuestions } from "./extract";
 import { readOnlyViewportRect } from "./viewport-capture";
@@ -23,8 +24,7 @@ function completeText(question: ExtractedQuestion, element: Element): boolean {
   const options = question.options;
   if (!question.stem.trim() || options.length < 2 || options.length > 255 || options.some(option => !option.label.trim() || !option.text.trim())) return false;
   if (new Set(options.map(option => option.id)).size !== options.length ||
-      new Set(options.map(option => option.label.trim().toUpperCase())).size !== options.length ||
-      new Set(options.map(option => option.text.trim().toLowerCase())).size !== options.length) return false;
+      new Set(options.map(option => option.label.trim().toUpperCase())).size !== options.length) return false;
   if (question.warnings.length) return false;
   // Image labels/alt text and CSS backgrounds are not transcriptions.
   if (element.querySelector("img,canvas,svg,iframe,frame,math") || element.matches("img,canvas,svg,iframe,frame,math")) return false;
@@ -44,7 +44,7 @@ export function currentPageQuestions(): ExtractedQuestion[] {
     const questions: ExtractedQuestion[] = [];
     for (const { element } of candidates) {
       // Re-extract in viewport coordinates, including open shadow roots.
-      const question = extractFromElement(element);
+      const question = sanitizeDomQuestion(extractFromElement(element));
       if (!completeText(question, element) || question.options.some(option => !option.sourceRect || !exposed(option.sourceRect, element))) return [viewportQuestion()];
       questions.push(question);
     }
@@ -54,5 +54,3 @@ export function currentPageQuestions(): ExtractedQuestion[] {
     return [viewportQuestion()];
   }
 }
-
-export function currentPageQuestion(): ExtractedQuestion { return currentPageQuestions()[0]; }

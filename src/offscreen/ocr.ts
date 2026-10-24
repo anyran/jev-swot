@@ -7,6 +7,10 @@ interface Point { x: number; y: number }
 interface Box { x: number; y: number; width: number; height: number; confidence: number; quad?: [Point, Point, Point, Point]; lowConfidenceRatio?: number }
 export interface OcrResult { text: string; confidence: number; warnings: RecognitionWarning[]; boxes: Array<Box & { text: string }>; backend: "wasm" | "webgpu"; rotation?: 0 | 90 | -90 }
 const MAX_CROP_PIXELS = 5_000_000;
+// Offscreen inference already runs outside the page. Avoid pthread/proxy worker
+// URLs and cross-origin-isolation assumptions in the extension document.
+ort.env.wasm.numThreads = 1;
+ort.env.wasm.proxy = false;
 
 export class PaddleOcr {
   private detector?: ort.InferenceSession;
@@ -86,9 +90,14 @@ export class PaddleOcr {
     } finally { bitmap.close(); }
   }
   private async recognizeCrop(crop: ImageData, cropScale: number, signal?: AbortSignal): Promise<OcrResult> {
-    const candidates = [crop, enhanceGrayscale(crop), adaptiveThreshold(crop)];
+    const candidates = [() => crop, () => enhanceGrayscale(crop), () => adaptiveThreshold(crop)];
     const attempts: OcrResult[] = [];
-    for (const candidate of candidates) { throwIfAborted(signal); attempts.push(await this.recognizeVariant(candidate, 0, signal)); }
+    for (const candidate of candidates) {
+      throwIfAborted(signal);
+      const attempt = await this.recognizeVariant(candidate(), 0, signal);
+      attempts.push(attempt);
+      if (attempt.confidence >= 0.85 && !attempt.warnings.includes("LOW_OCR_CONFIDENCE")) break;
+    }
     let best = attempts.reduce((winner, attempt) => qualityScore(attempt) > qualityScore(winner) ? attempt : winner);
     if (best.confidence < 0.62 && crop.height > crop.width * 1.35) {
       const rotations = [rotateImage(crop, 90), rotateImage(crop, -90)];
@@ -215,10 +224,21 @@ function resizeForDetection(image: ImageData): ImageData {
   const width = Math.max(32, Math.round(image.width * scale / 32) * 32), height = Math.max(32, Math.round(image.height * scale / 32) * 32);
   return resize(image, width, height);
 }
-function resizeForRecognition(image: ImageData): ImageData {
-  const height = 48, width = Math.min(640, Math.max(16, Math.ceil((image.width / image.height) * height)));
-  return resize(image, width, height);
+export function recognitionSize(width: number, height: number): { width: number; height: number } {
+  const scale = Math.min(48 / Math.max(1, height), 4096 / Math.max(1, width));
+  return { width: Math.max(16, Math.ceil(width * scale)), height: Math.max(1, Math.round(height * scale)) };
 }
+function resizeForRecognition(image: ImageData): ImageData {
+  const size = recognitionSize(image.width, image.height);
+  const resized = resize(image, size.width, size.height);
+  if (size.height === 48) return resized;
+  // Very long lines are uniformly scaled and padded, never squeezed sideways.
+  const canvas = new OffscreenCanvas(size.width, 48), context = canvas.getContext("2d", { willReadFrequently: true })!;
+  context.fillStyle = "white"; context.fillRect(0, 0, size.width, 48);
+  context.putImageData(resized, 0, Math.floor((48 - size.height) / 2));
+  return context.getImageData(0, 0, size.width, 48);
+}
+
 function padToWidth(image: ImageData, width: number): ImageData {
   if (image.width === width) return image;
   const canvas = new OffscreenCanvas(width, image.height), context = canvas.getContext("2d", { willReadFrequently: true })!;

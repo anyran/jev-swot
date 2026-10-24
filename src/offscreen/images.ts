@@ -1,4 +1,4 @@
-import type { DOMRectLike, QuestionVisualPart, ScrollCapturePiece, VisionImage } from "../shared/types";
+import type { DOMRectLike, ScrollCapturePiece, VisionImage } from "../shared/types";
 
 const MAX_IMAGE_PIXELS = 24_000_000;
 const MAX_IMAGE_DIMENSION = 32_000;
@@ -104,110 +104,38 @@ async function stitchTiledScrollImages(pieces: ScrollCapturePiece[], width: numb
   const preview = overview.getContext("2d")!;
   preview.fillStyle = "white"; preview.fillRect(0, 0, overview.width, overview.height);
   const tiles: VisionImage[] = [];
-  for (const rect of imageTiles(width, height)) {
-    const canvas = new OffscreenCanvas(rect.width, rect.height), context = canvas.getContext("2d")!;
-    context.fillStyle = "white"; context.fillRect(0, 0, rect.width, rect.height);
-    for (const segment of segments) {
-      const left = Math.max(rect.x, segment.target.x), top = Math.max(rect.y, segment.target.y);
-      const right = Math.min(rect.x + rect.width, segment.target.x + segment.target.width), bottom = Math.min(rect.y + rect.height, segment.target.y + segment.target.height);
-      if (right <= left || bottom <= top) continue;
-      if (!segment.imageDataUrl.startsWith("data:image/png;base64,")) throw new Error("滚动截图不是浏览器 PNG 图像。");
-      const bitmap = await createImageBitmap(await (await fetch(segment.imageDataUrl)).blob());
-      try {
+  const decoded = new Map<string, { bitmap: ImageBitmap; bottom: number }>();
+  try {
+    for (const rect of imageTiles(width, height)) {
+      for (const [url, entry] of decoded) if (entry.bottom <= rect.y) {
+        entry.bitmap.close(); decoded.delete(url);
+      }
+      const canvas = new OffscreenCanvas(rect.width, rect.height), context = canvas.getContext("2d")!;
+      context.fillStyle = "white"; context.fillRect(0, 0, rect.width, rect.height);
+      for (const segment of segments) {
+        const left = Math.max(rect.x, segment.target.x), top = Math.max(rect.y, segment.target.y);
+        const right = Math.min(rect.x + rect.width, segment.target.x + segment.target.width), bottom = Math.min(rect.y + rect.height, segment.target.y + segment.target.height);
+        if (right <= left || bottom <= top) continue;
+        if (!segment.imageDataUrl.startsWith("data:image/png;base64,")) throw new Error("滚动截图不是浏览器 PNG 图像。");
+        let entry = decoded.get(segment.imageDataUrl);
+        if (!entry) {
+          const bitmap = await createImageBitmap(await (await fetch(segment.imageDataUrl)).blob());
+          const bottom = Math.max(...segments.filter(piece => piece.imageDataUrl === segment.imageDataUrl).map(piece => piece.target.y + piece.target.height));
+          entry = { bitmap, bottom }; decoded.set(segment.imageDataUrl, entry);
+        }
+        const bitmap = entry.bitmap;
         if (Math.abs(bitmap.width / viewportWidth - scale) > 0.001) throw new Error("截图期间页面缩放发生变化，请重新识别。");
         if (segment.source.x + segment.source.width > bitmap.width || segment.source.y + segment.source.height > bitmap.height) throw new Error("滚动截图区域越界，请重新识别。");
         const ratioX = segment.source.width / segment.target.width, ratioY = segment.source.height / segment.target.height;
         context.drawImage(bitmap, segment.source.x + (left - segment.target.x) * ratioX, segment.source.y + (top - segment.target.y) * ratioY, (right - left) * ratioX, (bottom - top) * ratioY, left - rect.x, top - rect.y, right - left, bottom - top);
-      } finally { bitmap.close(); }
+      }
+      tiles.push({ imageDataUrl: await canvasDataUrl(canvas), rect });
+      preview.drawImage(canvas, rect.x * previewScale, rect.y * previewScale, rect.width * previewScale, rect.height * previewScale);
+      // Release the native pixel buffer before building the next tile.
+      canvas.width = 1; canvas.height = 1;
     }
-    tiles.push({ imageDataUrl: await canvasDataUrl(canvas), rect });
-    preview.drawImage(canvas, rect.x * previewScale, rect.y * previewScale, rect.width * previewScale, rect.height * previewScale);
-    // Release the native pixel buffer before building the next tile.
-    canvas.width = 1; canvas.height = 1;
-  }
+  } finally { for (const { bitmap } of decoded.values()) bitmap.close(); }
   return { ok: true, imageDataUrl: await canvasDataUrl(overview), width, height, tiles };
-}
-
-/** Build a local recognition image from text and original pixels, off-page. */
-export async function composeQuestionImage(parts: QuestionVisualPart[]) {
-  const bitmaps = new Map<number, ImageBitmap>();
-  try {
-    for (const [index, part] of parts.entries()) {
-      if (!part.imageUrl) continue;
-      const url = new URL(part.imageUrl);
-      if (!["https:", "http:", "data:"].includes(url.protocol)) throw new Error("题目原图地址不可读取。");
-      const response = await fetch(part.imageUrl, { credentials: "include", signal: AbortSignal.timeout(20_000) });
-      if (!response.ok) throw new Error(`无法读取题目原图 (${response.status})；页面保持原样。`);
-      if (/^(?:text\/html|application\/(?:json|xhtml\+xml))/i.test(response.headers.get("content-type") ?? "")) throw new Error("原图地址返回了网页内容，可能需要登录或防盗链校验。");
-      const bitmap = await decodeImage(await response.blob());
-      bitmaps.set(index, bitmap);
-      validateImageSize(bitmap.width, bitmap.height);
-    }
-    if (!bitmaps.size) throw new Error("没有可识别的图片原始数据。");
-    const hasText = parts.some((part) => part.text?.trim());
-    const padding = hasText ? 24 : 0;
-    const width = Math.max(hasText ? 800 : 1, ...[...bitmaps.values()].map((bitmap) => bitmap.width + padding * 2));
-    const measuring = new OffscreenCanvas(1, 1).getContext("2d")!;
-    measuring.font = "22px monospace";
-    const lines = new Map<number, string[]>();
-    let height = padding;
-    for (const [index, part] of parts.entries()) {
-      const bitmap = bitmaps.get(index);
-      if (bitmap) height += bitmap.height + (hasText ? 12 : 0);
-      else if (part.text?.trim()) {
-        const wrapped = wrapImageText(part.text, width - padding * 2, measuring);
-        lines.set(index, wrapped);
-        height += wrapped.length * 30 + 8;
-      }
-    }
-    height += padding;
-    validateImageSize(width, height);
-    const canvas = new OffscreenCanvas(width, height), context = canvas.getContext("2d")!;
-    context.fillStyle = "white"; context.fillRect(0, 0, width, height);
-    context.fillStyle = "black"; context.font = "22px monospace"; context.textBaseline = "top";
-    let y = padding;
-    for (const [index] of parts.entries()) {
-      const bitmap = bitmaps.get(index);
-      if (bitmap) { context.drawImage(bitmap, padding, y); y += bitmap.height + (hasText ? 12 : 0); }
-      else if (lines.has(index)) {
-        for (const line of lines.get(index)!) { context.fillText(line, padding, y); y += 30; }
-        y += 8;
-      }
-    }
-    return { ok: true, imageDataUrl: await canvasDataUrl(canvas), width, height };
-  } finally { for (const bitmap of bitmaps.values()) bitmap.close(); }
-}
-
-async function decodeImage(blob: Blob): Promise<ImageBitmap> {
-  try { return await createImageBitmap(blob); }
-  catch {
-    // Some SVG and image formats work in <img> but not createImageBitmap(blob).
-    const url = URL.createObjectURL(blob);
-    try {
-      const image = new Image();
-      image.src = url;
-      await image.decode();
-      validateImageSize(image.naturalWidth, image.naturalHeight);
-      const canvas = new OffscreenCanvas(image.naturalWidth, image.naturalHeight);
-      canvas.getContext("2d")!.drawImage(image, 0, 0);
-      return await createImageBitmap(canvas);
-    } catch { throw new Error("图片数据无法解码，正在尝试当前可见区域截图。"); }
-    finally { URL.revokeObjectURL(url); }
-  }
-}
-
-function wrapImageText(text: string, width: number, context: OffscreenCanvasRenderingContext2D): string[] {
-  return text.replace(/\t/g, "    ").split(/\r?\n/).flatMap((line) => {
-    if (!line.trim()) return [""];
-    const wrapped: string[] = [];
-    let current = "";
-    for (const character of line) {
-      if (current && context.measureText(current + character).width > width) { wrapped.push(current); current = ""; }
-      current += character;
-    }
-    wrapped.push(current);
-    return wrapped;
-  });
 }
 
 async function canvasDataUrl(canvas: OffscreenCanvas): Promise<string> {

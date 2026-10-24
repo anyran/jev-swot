@@ -1,23 +1,11 @@
-import type { ExtractedQuestion, QuestionOption, QuestionVisualPart, RecognitionWarning } from "../shared/types";
+import { fallbackOptionLabel, parseOptionLine } from "../shared/option-lines";
+import type { ExtractedQuestion, QuestionOption, RecognitionWarning } from "../shared/types";
 
 const EXCLUDED = "script,style,noscript,nav,header,footer,aside,iframe,[role='banner'],[role='navigation'],[role='complementary'],[hidden],[aria-hidden='true'],[data-jev-swot-root],[data-ad],[data-advertisement],[aria-label*='advertisement' i],[aria-label*='广告'],[class~='ad'],[class*=' ad-'],[class^='ad-'],[class*='advertisement' i],[id*='advertisement' i]";
 const VISUAL_CUE = /(?:如图|下图|图中|曲线|折线|柱状|散点|阴影|面积|图表|统计图|几何|化学(?:结构|式)|结构式|分子|坐标(?:系|轴)?|示意图|diagram|graph|figure|chart|plot|axis|geometry|chemical\s+structure|molecule)/i;
-const FORMULA_CUE = /[∑√∫≈≠≤≥±×÷∞∂∇∈∉∝→←↔^]|[⁰¹²³⁴⁵⁶⁷⁸⁹₀₁₂₃₄₅₆₇₈₉]|\b(?:sin|cos|tan|log|ln|lim)\b|\$[^$]+\$/i;
+
 const MULTIPLE_CUE = /(?:多选|可多选|选择所有|所有正确|select all|multiple choice)/i;
 const SINGLE_CUE = /(?:单选|只能选择一项|判断题|single choice|true or false)/i;
-// Keep this tiny parser local: the content entry must remain a classic,
-// self-contained MV3 script.  It mirrors core/question.ts, which is used by
-// OCR and the background worker.
-const OPTION_RE = /^\s*(?:(?:([A-Ha-h])(?:[.．、)）:]|\s+))|(?:([1-9]\d{0,2})[.．、)）:])|(?:([①②③④⑤⑥⑦⑧⑨])[.．、)）:]))\s*(.+)$/;
-const MARKED_OPTION_RE = /^\s*(?:\[\s*[xX✓✔]?\s*\]|[☐☑□■○●◯◉◒✓✔])\s*(?:(?:([A-Ha-h])(?:[.．、)）:]|\s+))|(?:([1-9]\d{0,2})[.．、)）:])|(?:([①②③④⑤⑥⑦⑧⑨])[.．、)）:]))?\s*(.+)$/u;
-function fallbackOptionLabel(index: number): string { return index < 26 ? String.fromCharCode(65 + index) : String(index + 1); }
-function parseOptionLine(line: string, index: number): { label: string; text: string } | undefined {
-  const normalized = line.replace(/^\s*[（(]([A-Ha-h])[）)]\s*/, "$1 ");
-  const match = OPTION_RE.exec(normalized), markedMatch = match ? undefined : MARKED_OPTION_RE.exec(normalized);
-  if (match) return { label: match[1]?.toUpperCase() || match[2] || match[3]!, text: match[4] };
-  if (markedMatch) return { label: markedMatch[1]?.toUpperCase() || markedMatch[2] || markedMatch[3] || fallbackOptionLabel(index), text: markedMatch[4] };
-  return undefined;
-}
 function visible(element: Element): boolean {
   const style = getComputedStyle(element);
   const rect = element.getBoundingClientRect();
@@ -294,67 +282,6 @@ function normalizeFingerprint(value: string): string {
   return value.normalize("NFKC").replace(/[\s\p{P}\p{S}]+/gu, "").toLocaleLowerCase();
 }
 
-/** Read existing nodes and resources; never scroll, resize or clone the page. */
-export async function collectQuestionVisualParts(element: Element, clip?: { x: number; y: number; width: number; height: number }): Promise<QuestionVisualPart[]> {
-  const parts: QuestionVisualPart[] = [];
-  const visit = async (node: Node): Promise<void> => {
-    if (node instanceof Text) {
-      const parent = composedTextParent(node);
-      if (parent && !isExcluded(parent) && visible(parent) && textIntersects(node, clip) && node.textContent?.trim()) parts.push({ text: node.textContent });
-      return;
-    }
-    if (node instanceof Element) {
-      if (isExcluded(node) || !visible(node) || !intersects(node, clip)) return;
-      if (node instanceof HTMLImageElement) {
-        const url = node.currentSrc || node.src;
-        if (!url) throw new Error("题目图片没有可读取的原图地址。");
-        // Copy pixels already decoded by the page before re-fetching a URL.
-        // This also handles images whose URL now returns a login/error page.
-        if (node.complete && node.naturalWidth > 0 && node.naturalHeight > 0 && node.naturalWidth * node.naturalHeight <= 24_000_000) {
-          try {
-            const canvas = new OffscreenCanvas(node.naturalWidth, node.naturalHeight);
-            canvas.getContext("2d")!.drawImage(node, 0, 0);
-            parts.push({ imageUrl: await imageBlobDataUrl(await canvas.convertToBlob({ type: "image/png" })) });
-            return;
-          } catch { /* Cross-origin pixels can be tainted; try the resource. */ }
-        }
-        if (url.startsWith("blob:")) {
-          const response = await fetch(url);
-          if (!response.ok) throw new Error("无法读取题目图片原始数据。");
-          parts.push({ imageUrl: await imageBlobDataUrl(await response.blob()) });
-        } else parts.push({ imageUrl: url });
-        return;
-      }
-      if (node instanceof HTMLCanvasElement) {
-        try { parts.push({ imageUrl: node.toDataURL("image/png") }); }
-        catch { throw new Error("浏览器不允许读取这张画布的原始像素；已保持页面原样，未滚动或重新绘制。"); }
-        return;
-      }
-      if (node instanceof SVGSVGElement) {
-        parts.push({ imageUrl: `data:image/svg+xml;charset=utf-8,${encodeURIComponent(new XMLSerializer().serializeToString(node))}` });
-        return;
-      }
-      if (node.matches("input,textarea,select,button")) return;
-      if (node.shadowRoot) { await visit(node.shadowRoot); return; }
-      if (node instanceof HTMLSlotElement) {
-        const assigned = node.assignedNodes({ flatten: true });
-        if (assigned.length) { for (const child of assigned) await visit(child); return; }
-      }
-    }
-    for (const child of node.childNodes) await visit(child);
-  };
-  await visit(element);
-  if (!parts.some((part) => part.imageUrl)) throw new Error("这道题没有可读取的图片或画布原始数据；请框选当前可见题目识别。");
-  return parts;
-}
-
-async function imageBlobDataUrl(blob: Blob): Promise<string> {
-  const bytes = new Uint8Array(await blob.arrayBuffer());
-  let binary = "";
-  for (let offset = 0; offset < bytes.length; offset += 0x8000) binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
-  return `data:${blob.type};base64,${btoa(binary)}`;
-}
-
 export function extractFromElement(element: Element, clip?: { x: number; y: number; width: number; height: number }): ExtractedQuestion {
   const controls = queryComposedAll<HTMLInputElement>(element, "input[type=radio],input[type=checkbox]").filter((input) => visible(input) && intersects(input, clip));
   const optionElements = controls.length
@@ -365,7 +292,6 @@ export function extractFromElement(element: Element, clip?: { x: number; y: numb
   const options: QuestionOption[] = dedup.map((node, index) => {
     const raw = cleanText(visibleText(node, clip) || node.getAttribute("aria-label") || node.getAttribute("title") || queryComposedAll(node, "input, [role=radio], [role=checkbox], [role=option]")[0]?.getAttribute("aria-label") || "");
     const parsed = parseOptionLine(raw, index);
-    const visual = visualsWithin(node, clip).length > 0;
     const labelOnly = OPTION_LABEL_ONLY.exec(raw);
     return { id: `option_${index + 1}`, label: parsed?.label ?? labelOnly?.[1].toUpperCase() ?? fallbackOptionLabel(index), text: labelOnly ? "" : parsed?.text || raw, sourceRect: rectOf(node) };
   }).filter((option, index) => option.text || visualsWithin(dedup[index], clip).length || (!isExcluded(dedup[index]) && OPTION_LABEL_ONLY.test(visibleText(dedup[index], clip))));
@@ -391,7 +317,7 @@ export function extractFromElement(element: Element, clip?: { x: number; y: numb
   const hasFormulaMarkup = element.matches("math,msup,msub,sup,sub,[class*='katex' i],[class*='mathjax' i]") || queryComposedAll(element, "math,msup,msub,sup,sub,[class*='katex' i],[class*='mathjax' i]").length > 0;
   const complete = !!stem && options.length >= 2 && options.every((option) => option.text.trim());
   const warnings: RecognitionWarning[] = complete ? [] : ["INCOMPLETE_OPTIONS"];
-  if (FORMULA_CUE.test(allText) || hasFormulaMarkup) warnings.push("POSSIBLE_FORMULA");
+  if (hasFormulaMarkup) warnings.push("POSSIBLE_FORMULA");
   if (hasRelevantVisual) warnings.push("POSSIBLE_DIAGRAM", "VISION_MODEL_REQUIRED");
   return {
     source: "dom", questionType,
