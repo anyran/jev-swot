@@ -1,7 +1,8 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_SETTINGS, type ExtractedQuestion, type WorkerRequest } from "../shared/types";
+import { DetailCache } from "./detail-cache";
 import { getSettings, getSecrets } from "../shared/storage";
-import { answerWithLlm, answerWithRawText, recognizeWithVision, structureOcrText } from "../core/llm";
+import { answerWithLlm, answerWithRawText, answerWithVision, recognizeWithVision, structureOcrText } from "../core/llm";
 import { askJev } from "../core/typesafe";
 
 vi.mock("../shared/storage", async original => ({
@@ -11,7 +12,7 @@ vi.mock("../shared/storage", async original => ({
 }));
 vi.mock("../core/llm", async original => ({
   ...await original<typeof import("../core/llm")>(),
-  answerWithLlm: vi.fn(), answerWithRawText: vi.fn(), recognizeWithVision: vi.fn(), structureOcrText: vi.fn()
+  answerWithLlm: vi.fn(), answerWithRawText: vi.fn(), answerWithVision: vi.fn(), recognizeWithVision: vi.fn(), structureOcrText: vi.fn()
 }));
 vi.mock("../core/typesafe", () => ({ askJev: vi.fn() }));
 
@@ -29,7 +30,7 @@ beforeAll(async () => {
     scripting: { unregisterContentScripts: vi.fn() }, commands: { onCommand: event() }, action: { onClicked: event() },
     runtime: { onMessage: event(), onConnect: event(), sendMessage: vi.fn() },
     offscreen: { hasDocument: vi.fn(async () => true) },
-    tabs: { sendMessage: vi.fn(async () => {}), captureVisibleTab: vi.fn() }
+    tabs: { sendMessage: vi.fn(async () => {}), captureVisibleTab: vi.fn(), query: vi.fn(async () => [{ id: 1 }]) }
   });
   ({ handle, attachOcrRects } = await import("./index"));
 });
@@ -38,9 +39,20 @@ beforeEach(() => {
   vi.mocked(getSettings).mockResolvedValue(structuredClone(DEFAULT_SETTINGS));
   vi.mocked(getSecrets).mockResolvedValue({ llmApiKey: "key" });
 });
-afterEach(async () => { await handle({ type: "CLEAR_SESSION" }, sender); });
+afterEach(async () => { await handle({ type: "CLEAR_SESSION" }, sender); vi.restoreAllMocks(); });
 
 describe("background analysis routing", () => {
+  it("does not manufacture a browser grant when forwarding an iframe page gesture", async () => {
+    expect(await handle({ type: "START_TOP_PAGE_SCAN" }, { ...sender, frameId: 2 })).toMatchObject({ ok: true });
+    expect(chrome.tabs.sendMessage).toHaveBeenCalledWith(1, { type: "START_PAGE_SCAN", captureAuthorized: false }, { frameId: 0 });
+  });
+  it("turns Chrome's native screenshot rejection into an actionable shortcut error", async () => {
+    vi.mocked(chrome.tabs.captureVisibleTab).mockRejectedValueOnce(new Error("Either <all_urls> or activeTab permission is required"));
+    const response = await handle({ type: "CAPTURE_VISIBLE_TAB" }, sender);
+    expect(response).toMatchObject({ ok: false, code: "CAPTURE_REQUIRES_SHORTCUT", message: expect.stringContaining("Alt + Shift + X") });
+    expect(answerWithLlm).not.toHaveBeenCalled();
+    expect(answerWithVision).not.toHaveBeenCalled();
+  });
   it("does not highlight short options by substring or reuse ambiguous OCR rows", () => {
     const q = structuredClone(question);
     const boxes = ["题干中包含 3 和 4", "A. 3", "B. 4", "B. 4"].map((text, index) => ({ text, x: 0, y: index * 30, width: 100, height: 20, confidence: .9 }));
@@ -63,6 +75,21 @@ describe("background analysis routing", () => {
     expect(chrome.runtime.sendMessage).not.toHaveBeenCalled();
     expect(askJev).not.toHaveBeenCalled();
   });
+  it.each(["vision", "ocr"] as const)("returns an answer with an explicit unavailable-detail reason for an oversized %s capture", async kind => {
+    vi.spyOn(DetailCache.prototype, "add").mockReturnValueOnce(undefined);
+    vi.mocked(answerWithRawText).mockResolvedValue(answer);
+    vi.mocked(answerWithVision).mockResolvedValue({ ...answer, answerOptionLabels: ["B"] });
+    vi.mocked(chrome.runtime.sendMessage).mockImplementation(async (request: unknown) => (request as WorkerRequest).type === "CROP_IMAGE"
+      ? { ok: true, imageDataUrl: "data:image/png;base64,pixels", width: 100, height: 100 }
+      : { ok: true, text: "哪个数字是偶数？\nA. 3\nB. 4", confidence: .95, boxes: [] });
+    const response = await handle({ type: "ANALYZE", requestId: "large", question: incomplete, screenshot: "pixels", captureAuthorized: true, visionConsent: kind === "vision" ? "allow" : "deny" }, sender);
+    expect(response).toMatchObject({ ok: true, directAnswer: { answerLabels: ["B"] }, detailsUnavailableReason: expect.stringContaining("超过详情缓存容量") });
+    expect(response.ok && response.detailToken).toBeUndefined();
+    expect(response.ok && response.diagnostic).toBeUndefined();
+    expect(response.question).toBeUndefined();
+    expect(structureOcrText).not.toHaveBeenCalled();
+    expect(recognizeWithVision).not.toHaveBeenCalled();
+  });
   it("defers actual OCR structure extraction until LOAD_DETAILS and consumes the token", async () => {
     vi.mocked(answerWithRawText).mockResolvedValue(answer);
     const boxes = ["哪个数字是偶数？", "A. 3", "B. 4"].map((text, index) => ({ text, x: 0, y: index * 30, width: 100, height: 20, confidence: .95 }));
@@ -78,7 +105,7 @@ describe("background analysis routing", () => {
     const details = await handle({ type: "LOAD_DETAILS", requestId: "details", detailToken: response.detailToken }, sender);
     expect(details).toMatchObject({ ok: true, question: { stem: question.stem }, directAnswer: { answerOptionIds: ["option_2"] } });
     expect(structureOcrText).toHaveBeenCalledOnce();
-    expect(chrome.tabs.sendMessage).toHaveBeenCalledWith(1, expect.objectContaining({ type: "ANALYZE_PROGRESS", requestId: "details" }));
+    expect(chrome.tabs.sendMessage).toHaveBeenCalledWith(1, expect.objectContaining({ type: "ANALYZE_PROGRESS", requestId: "details", stage: "details-ocr" }));
     expect(await handle({ type: "LOAD_DETAILS", requestId: "again", detailToken: response.detailToken }, sender)).toMatchObject({ ok: false, code: "DETAILS_EXPIRED" });
     expect(recognizeWithVision).not.toHaveBeenCalled();
   });

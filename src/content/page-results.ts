@@ -3,7 +3,6 @@ import type { ExtractedQuestion, WorkerResponse } from "../shared/types";
 export type PageResultState = "queued" | "running" | "done" | "failed" | "skipped";
 export interface PageResultItem {
   question: ExtractedQuestion;
-  sourceLabel?: string;
   state: PageResultState;
   message?: string;
   response?: WorkerResponse;
@@ -20,7 +19,6 @@ export class PageResultsOverlay {
   private scanning = false;
   private scanFinished = false;
   private scanWarning?: string;
-  private notice?: string;
 
   constructor(
     questions: ExtractedQuestion[],
@@ -48,26 +46,10 @@ export class PageResultsOverlay {
     this.onStart();
   }
 
-  addQuestion(question: ExtractedQuestion, sourceLabel?: string) {
-    this.items.push({ question, sourceLabel, state: "queued" });
-    this.render();
-    return this.items.length - 1;
-  }
-
-  beginScan() {
-    this.scanning = true;
-    this.render();
-  }
-
   finishScan(warning?: string) {
     this.scanning = false;
     this.scanFinished = true;
     this.scanWarning = warning;
-    this.render();
-  }
-
-  setNotice(message: string) {
-    this.notice = message;
     this.render();
   }
 
@@ -79,7 +61,7 @@ export class PageResultsOverlay {
 
   setProgress(index: number, message: string) {
     const item = this.items[index];
-    if (!item || this.cancelled) return;
+    if (!item || this.cancelled || item.state === "skipped") return;
     item.state = "running";
     item.message = message;
     this.render();
@@ -138,24 +120,23 @@ export class PageResultsOverlay {
     const rows = this.items.length
       ? this.items.map((item, index) => this.renderItem(item, index)).join("")
       : this.scanning
-        ? `<article><p class="running">正在后台读取已加载的题目，并逐题识别…</p><small>保留当前页面的滚动位置和原始展示。</small></article>`
+        ? `<article><p class="running">正在逐题分析当前可见的文本题…</p><small>需要截图时使用浏览器当前画面，并在上传前检查授权。</small></article>`
         : `<article><p class="error">${escapeHtml(this.emptyMessage)}</p><small>可使用框选快捷键对单道图片题或特殊布局题进行识别。</small></article>`;
     const summary = this.scanning
       ? `正在分析 · 已处理 ${this.items.filter((item) => item.state === "done" || item.state === "failed" || item.state === "skipped").length} / ${this.items.length} 题`
       : this.started
         ? `已处理 ${this.items.filter((item) => item.state === "done" || item.state === "failed" || item.state === "skipped").length} / ${this.items.length} 题`
-        : "确认后会只读当前网页及浏览器可读取的嵌入框架中已经加载的题目，包括屏幕外的内容。图片题直接在后台读取原图；题目文字发送给你配置的模型，图片在你本次允许或已授权当前网站后上传。";
+        : "将逐题分析当前可见、无遮挡的主页面文本题。需要图像识别时使用浏览器截图，上传前检查本次或当前网站授权。";
     const permissionNote = !this.started
-      ? `<p class="permission-note"><b>图片题识别：</b>后台读取完整原图和选项标签，不滚动、不修改页面布局、不打开其他标签页。未授权网站上传前会询问，可勾选“当前网站后续都允许”。</p>`
+      ? `<p class="permission-note"><b>图片题识别：</b>使用当前标签页的实际截图；整页回退可能前台滚动并在完成后恢复位置。框架仅识别画面中已展示的像素，不读取网页原图。</p>`
       : "";
     const warning = this.scanWarning ? `<p class="error">${escapeHtml(this.scanWarning)}</p>` : "";
-    const notice = this.notice ? `<p class="notice">${escapeHtml(this.notice)}</p>` : "";
     const action = !this.started
       ? `<button data-action="close">取消</button><button class="primary" data-action="start">开始整页分析</button>`
       : this.scanFinished
         ? `<button data-action="close">关闭</button>`
         : `<button data-action="cancel" ${this.cancelled ? "disabled" : ""}>取消整页分析</button>`;
-    this.root.innerHTML = `<style>${CSS}</style><section><header><b>整页逐题识别</b><button data-action="close" aria-label="关闭">×</button></header><main><p class="summary">${escapeHtml(summary)}</p>${permissionNote}${notice}${warning}<div class="items">${rows}</div><footer>${action}</footer></main></section>`;
+    this.root.innerHTML = `<style>${CSS}</style><section><header><b>整页逐题识别</b><button data-action="close" aria-label="关闭">×</button></header><main><p class="summary">${escapeHtml(summary)}</p>${permissionNote}${warning}<div class="items">${rows}</div><footer>${action}</footer></main></section>`;
     this.root.querySelector('[data-action="start"]')?.addEventListener("click", () => {
       this.start();
     });
@@ -179,7 +160,7 @@ export class PageResultsOverlay {
   }
 
   private renderItem(item: PageResultItem, index: number) {
-    const question = escapeHtml(compact(item.question.stem || "图片题（后台读取原图及选项标签）", 120));
+    const question = escapeHtml(compact(item.question.stem || "图片题（需要截图识别）", 120));
     let result = "";
     if (item.state === "queued") result = `<small>等待处理</small>`;
     else if (item.state === "running") result = `<small class="running">${escapeHtml(item.message ?? "正在分析…")}</small>`;
@@ -205,10 +186,9 @@ export class PageResultsOverlay {
       const answer = item.response.directAnswer;
       const points = answer.knowledgePoints.length ? `<ul>${answer.knowledgePoints.map((point) => `<li>${escapeHtml(point)}</li>`).join("")}</ul>` : "";
       const warning = answer.consistency === "unverified" ? `<small>${escapeHtml(answer.reviewWarning ?? "未完成复核，仅供参考。")}</small>` : "";
-      result = `<p class="answer">可能答案：${escapeHtml(answer.answerLabels.join("、"))}${answer.consistency === "unverified" ? " · 未复核" : ""}</p>${warning}<p>${escapeHtml(answer.explanation)}</p>${points}<small>不确定性：${escapeHtml(answer.uncertainty)}</small><button class="review" data-review="${index}">详情 / 校正</button>`;
+      result = `<p class="answer">可能答案：${escapeHtml(answer.answerLabels.join("、"))}${answer.consistency === "unverified" ? " · 未复核" : ""}</p>${warning}${item.response.detailsUnavailableReason ? `<p class="error">${escapeHtml(item.response.detailsUnavailableReason)}</p>` : ""}<p>${escapeHtml(answer.explanation)}</p>${points}<small>不确定性：${escapeHtml(answer.uncertainty)}</small><button class="review" data-review="${index}">详情 / 校正</button>`;
     } else result = `<p class="error">没有收到可显示的分析结果。</p>`;
-    const source = item.sourceLabel ? `<small class="source">${escapeHtml(item.sourceLabel)}</small>` : "";
-    return `<article><header><b>第 ${index + 1} 题</b><span>${escapeHtml(item.state === "done" ? "完成" : item.state === "failed" ? "需处理" : "")}</span></header>${source}<p class="question">${question}</p>${result}</article>`;
+    return `<article><header><b>第 ${index + 1} 题</b><span>${escapeHtml(item.state === "done" ? "完成" : item.state === "failed" ? "需处理" : "")}</span></header><p class="question">${question}</p>${result}</article>`;
   }
 }
 
@@ -223,5 +203,5 @@ function escapeHtml(value: string) {
 
 const CSS = `
 .remember-site{display:flex;align-items:center;gap:6px;margin:8px 0;font-size:12px}.remember-site input{width:14px;height:14px;margin:0}
-:host{all:initial}section{position:fixed;z-index:2147483647;right:12px;top:12px;width:390px;max-width:calc(100vw - 24px);max-height:calc(100vh - 24px);display:flex;flex-direction:column;background:rgba(255,255,255,.97);color:#111827;border:1px solid #cbd5e1;border-radius:12px;box-shadow:0 8px 32px #0f172a33;font:13px/1.45 system-ui,sans-serif;text-shadow:none}header{display:flex;justify-content:space-between;align-items:center;padding:10px 12px;border-bottom:1px solid #e2e8f0}header button{font-size:18px;background:transparent;border:0;color:inherit;cursor:pointer}main{min-height:0;overflow:auto;padding:10px 12px}.summary{margin:0 0 10px;color:#475569}.permission-note{margin:0 0 8px;padding:7px;background:#fff7ed;color:#9a3412;border-radius:6px}.notice{margin:0 0 8px;padding:7px;background:#eff6ff;color:#1e40af;border-radius:6px}.items{display:grid;gap:8px}article{padding:9px;border:1px solid #e2e8f0;border-radius:9px}article header{padding:0 0 5px;border:0;color:#475569}.source{display:block;margin:0 0 4px}.question{margin:4px 0 8px;font-weight:600;overflow-wrap:anywhere}.answer{margin:5px 0;color:#166534;font-weight:700}.error{margin:4px 0;color:#b91c1c}.running{color:#1d4ed8}details{margin:6px 0}details summary{cursor:pointer;color:#334155}ul{list-style:none;padding:0;margin:5px 0}li{display:flex;justify-content:space-between;padding:2px 0}small{color:#64748b;overflow-wrap:anywhere}.actions,footer{display:flex;justify-content:flex-end;gap:7px;margin-top:9px}footer{position:sticky;bottom:0;padding-top:8px;background:rgba(255,255,255,.97);border-top:1px solid #e2e8f0}button{padding:5px 8px;border:1px solid #94a3b8;border-radius:7px;background:#fff;color:#111827;cursor:pointer}.primary{background:#1d4ed8;border-color:#1d4ed8;color:#fff}.review{margin-top:5px;font-size:12px}
+:host{all:initial}section{position:fixed;z-index:2147483647;right:12px;top:12px;width:390px;max-width:calc(100vw - 24px);max-height:calc(100vh - 24px);display:flex;flex-direction:column;background:rgba(255,255,255,.97);color:#111827;border:1px solid #cbd5e1;border-radius:12px;box-shadow:0 8px 32px #0f172a33;font:13px/1.45 system-ui,sans-serif;text-shadow:none}header{display:flex;justify-content:space-between;align-items:center;padding:10px 12px;border-bottom:1px solid #e2e8f0}header button{font-size:18px;background:transparent;border:0;color:inherit;cursor:pointer}main{min-height:0;overflow:auto;padding:10px 12px}.summary{margin:0 0 10px;color:#475569}.permission-note{margin:0 0 8px;padding:7px;background:#fff7ed;color:#9a3412;border-radius:6px}.items{display:grid;gap:8px}article{padding:9px;border:1px solid #e2e8f0;border-radius:9px}article header{padding:0 0 5px;border:0;color:#475569}.question{margin:4px 0 8px;font-weight:600;overflow-wrap:anywhere}.answer{margin:5px 0;color:#166534;font-weight:700}.error{margin:4px 0;color:#b91c1c}.running{color:#1d4ed8}details{margin:6px 0}details summary{cursor:pointer;color:#334155}ul{list-style:none;padding:0;margin:5px 0}li{display:flex;justify-content:space-between;padding:2px 0}small{color:#64748b;overflow-wrap:anywhere}.actions,footer{display:flex;justify-content:flex-end;gap:7px;margin-top:9px}footer{position:sticky;bottom:0;padding-top:8px;background:rgba(255,255,255,.97);border-top:1px solid #e2e8f0}button{padding:5px 8px;border:1px solid #94a3b8;border-radius:7px;background:#fff;color:#111827;cursor:pointer}.primary{background:#1d4ed8;border-color:#1d4ed8;color:#fff}.review{margin-top:5px;font-size:12px}
 `;

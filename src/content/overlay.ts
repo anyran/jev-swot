@@ -58,6 +58,7 @@ export class ResultOverlay {
   private preview?: RecognitionPreview;
   private detailToken?: string;
   private diagnostic?: string;
+  private detailsUnavailableReason?: string;
   private detailsLoaded = false;
   private position = { left: 16, top: 16 };
   private expanded = false;
@@ -89,7 +90,7 @@ export class ResultOverlay {
     this.failure = undefined;
     this.preview = undefined;
     this.detailToken = undefined;
-    this.diagnostic = undefined;
+    this.diagnostic = undefined; this.detailsUnavailableReason = undefined;
     this.detailsLoaded = false;
     this.captureAuthorized = false;
   }
@@ -98,20 +99,17 @@ export class ResultOverlay {
     this.host.style.visibility = "hidden";
     return () => { this.host.style.visibility = previous; };
   }
-  loading(question: ExtractedQuestion, captureAuthorized = false, visionConsent?: "allow" | "deny") { this.requestQuestion = question; this.requestKind = "analyze"; this.visionConsent = visionConsent; this.question = question; this.probability = undefined; this.directResult = undefined; this.failure = undefined; this.preview = undefined; this.detailToken = undefined; this.diagnostic = undefined; this.detailsLoaded = false; this.captureAuthorized = captureAuthorized; this.expanded = false; this.progress("正在准备识别…"); }
+  loading(question: ExtractedQuestion, captureAuthorized = false, visionConsent?: "allow" | "deny") { this.requestQuestion = question; this.requestKind = "analyze"; this.visionConsent = visionConsent; this.question = question; this.probability = undefined; this.directResult = undefined; this.failure = undefined; this.preview = undefined; this.detailToken = undefined; this.diagnostic = undefined; this.detailsUnavailableReason = undefined; this.detailsLoaded = false; this.captureAuthorized = captureAuthorized; this.expanded = false; this.progress("正在准备识别…"); }
   showExisting(question: ExtractedQuestion, response: WorkerResponse, captureAuthorized = false) {
-    this.question = question;
-    this.requestQuestion = question;
-    this.requestKind = "analyze";
-    this.captureAuthorized = captureAuthorized;
+    this.loading(question, captureAuthorized);
     this.show(response);
   }
-  directLoading(question: ExtractedQuestion) { this.requestQuestion = question; this.requestKind = "direct"; this.question = question; this.probability = undefined; this.directResult = undefined; this.failure = undefined; this.preview = undefined; this.detailToken = undefined; this.diagnostic = undefined; this.detailsLoaded = true; this.expanded = false; this.progress("正在请求普通模型答题…"); }
+  directLoading(question: ExtractedQuestion) { this.requestQuestion = question; this.requestKind = "direct"; this.question = question; this.probability = undefined; this.directResult = undefined; this.failure = undefined; this.preview = undefined; this.detailToken = undefined; this.diagnostic = undefined; this.detailsUnavailableReason = undefined; this.detailsLoaded = true; this.expanded = false; this.progress("正在请求普通模型答题…"); }
   progress(message: string) { this.render("", true); const status = this.root.querySelector("[role=status]"); status?.setAttribute("aria-label", message || "正在识别详情…"); status?.setAttribute("title", message || "正在识别详情…"); }
   show(response: WorkerResponse) {
     if (response.question) this.question = response.question;
     if (response.preview) this.preview = response.preview;
-    if (response.ok && response.detailToken) this.detailToken = response.detailToken;
+    if (response.ok) { this.detailToken = response.detailToken; this.detailsUnavailableReason = response.detailsUnavailableReason; }
     if (response.ok && response.diagnostic) this.diagnostic = response.diagnostic;
     if (response.ok) this.detailsLoaded = !!response.question && !response.detailToken;
     this.failure = undefined;
@@ -194,10 +192,10 @@ export class ResultOverlay {
   private directDetails() {
     const result = this.directResult; if (!result) return "";
     const points = result.knowledgePoints.length ? `<ul>${result.knowledgePoints.map((point) => `<li>${escapeHtml(point)}</li>`).join("")}</ul>` : "";
-    const recognized = this.detailsLoaded && this.question?.stem ? `<div class="recognized-question"><b>题干</b><p>${escapeHtml(this.question.stem)}</p><b>候选项</b><ol>${this.question.options.map((option) => `<li><strong>${escapeHtml(option.label)}</strong> ${escapeHtml(option.text)}</li>`).join("")}</ol></div>` : `<small>点击详情后识别题干和候选项；当前先显示模型给出的可能答案。</small>`;
+    const recognized = this.detailsLoaded && this.question?.stem ? `<div class="recognized-question"><b>题干</b><p>${escapeHtml(this.question.stem)}</p><b>候选项</b><ul class="recognized-options">${this.question.options.map((option) => `<li><strong>${escapeHtml(option.label)}</strong> ${escapeHtml(option.text)}</li>`).join("")}</ul></div>` : this.detailsUnavailableReason ? `<p class="warning" role="status">${escapeHtml(this.detailsUnavailableReason)}</p>` : `<small>点击详情后识别题干和候选项；当前先显示模型给出的可能答案。</small>`;
     const diagnostic = this.diagnostic ? `<small>${escapeHtml(this.diagnostic)}</small>` : "";
     const reviewWarning = result.consistency === "unverified" ? `<div class="warning">${escapeHtml(result.reviewWarning ?? "未完成复核，仅供参考。")}</div>` : "";
-    return `<div class="detail-view"><p><strong>可能答案：${escapeHtml(result.answerLabels.join("、"))}</strong> · ${escapeHtml(result.model)}</p>${reviewWarning}${recognized}${diagnostic}<p class="explanation-copy">${escapeHtml(result.explanation)}</p>${points}<small>不确定性：${escapeHtml(result.uncertainty)}</small>${this.warnings()}<div class="actions"><button data-action="edit">校正题目</button></div></div>`;
+    return `<div class="detail-view"><p><strong>可能答案：${escapeHtml(result.answerLabels.join("、"))}</strong> · ${escapeHtml(result.model)}</p>${reviewWarning}${recognized}${diagnostic}<p class="explanation-copy">${escapeHtml(result.explanation)}</p>${points}<small>不确定性：${escapeHtml(result.uncertainty)}</small>${this.warnings()}${this.detailsUnavailableReason ? "" : `<div class="actions"><button data-action="edit">校正题目</button></div>`}</div>`;
   }
   private warnings() { return this.question?.warnings.length ? `<div class="warning">${this.question.warnings.map(warningText).join("；")}</div>` : ""; }
   private editor() {
@@ -324,6 +322,7 @@ export class ResultOverlay {
 function warningText(w: string) { return ({ LOW_OCR_CONFIDENCE: "OCR 置信度较低", POSSIBLE_FORMULA: "可能包含公式", POSSIBLE_DIAGRAM: "可能依赖图形", INCOMPLETE_OPTIONS: "选项可能不完整", VISION_MODEL_REQUIRED: "建议使用视觉模型", VISION_MODEL_UNSUPPORTED: "当前视觉模型不支持图片，已降级到本地 OCR", VISION_SERVICE_UNAVAILABLE: "视觉服务暂时不可用，已降级到本地 OCR", DOM_OCR_CONFLICT: "网页文字与 OCR 结果冲突", STRUCTURE_REVIEW_REQUIRED: "题目结构尚未确认，请校正" } as Record<string, string>)[w] ?? w; }
 function escapeHtml(value: string) { return value.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!); }
 const CSS_TEXT = `
+.recognized-options{list-style:none;padding-left:0}
 .remember-site{display:flex;align-items:center;gap:6px;margin:8px 0;font-size:12px}.remember-site input{width:14px;height:14px;margin:0}
 :host{all:initial}
 section{position:fixed;z-index:2147483647;left:12px;top:12px;width:220px;max-width:calc(100vw - 24px);max-height:calc(100vh - 24px);overflow:auto;background:transparent;color:var(--jev-text,#111827);border:0;border-radius:0;box-shadow:none;font:13px/1.4 system-ui,sans-serif;text-shadow:var(--jev-shadow,0 1px 2px rgba(255,255,255,.98),0 -1px 2px rgba(255,255,255,.98),1px 0 2px rgba(255,255,255,.98),-1px 0 2px rgba(255,255,255,.98));transition:opacity .16s ease}

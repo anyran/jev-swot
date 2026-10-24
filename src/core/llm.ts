@@ -21,7 +21,7 @@ type OutputValidation = {
 };
 export class LlmTimeoutError extends LlmError {
   constructor(timeoutMs: number) {
-    super(`模型请求超时（等待上限 ${Math.max(1, Math.ceil(timeoutMs / 1000))} 秒）。本次请求已停止，未自动重发；可在普通大模型设置中延长等待上限后重试。`, undefined, false, true);
+    super(timeoutMs <= 0 ? "本次模型任务的总等待预算已耗尽，请手动重试。" : `模型请求超时（等待上限 ${Math.max(1, Math.ceil(timeoutMs / 1000))} 秒）。本次请求已停止，未自动重发；可在普通大模型设置中延长等待上限后重试。`, undefined, false, true);
     this.name = "LlmTimeoutError";
   }
 }

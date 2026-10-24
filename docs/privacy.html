@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>做题 Jev 隐私政策</title><style>body{max-width:760px;margin:48px auto;padding:0 24px;font:16px/1.75 system-ui;color:#172033}h1,h2{line-height:1.25}a{color:#2563eb}</style></head>
 <body>
-<h1>做题 Jev 隐私政策</h1><p>最后更新：2026 年 10 月 24 日</p>
+<h1>做题 Jev 隐私政策</h1><p>最后更新：2026 年 10 月 25 日</p>
 <p>做题 Jev 只在用户通过快捷键、扩展按钮或 Alt + 双击主动触发时处理网页题目，不出售数据、不投放广告，也不自动勾选或提交网页答案。主快捷键为 Ctrl/Command + Shift + Y；若与浏览器或其他扩展冲突，可在 chrome://extensions/shortcuts 设置备用的 Windows/Linux: Alt + Shift + Y；macOS: Command + Shift + U。结果默认以低干扰的透明文字提示显示，详情通过图标按钮按需打开。</p>
 <h2>处理的数据</h2>
 <ul>
@@ -19,7 +19,7 @@
 <p>长代码题超过单张大图容量时，会自动输出保留原始像素的重叠片段，所有片段按同一道题交给视觉模型；本地 OCR 逐片识别并合并坐标。只生成小尺寸总览用于预览，识别、答案复核和详情使用原始片段，不要求手动框选分段。所有分片沿用本次上传授权。</p>
 <p>图片题干和图片选项（含代码截图）使用上述截图流程。截图保留设备像素，较大截图在本地切成重叠片段，一次视觉请求发送全部片段；详情复用这些片段。本地 OCR 按片段识别并合并文本框，图片不上传。</p>
 <p>上传提示可勾选“当前网站后续都允许”并点击允许。网站授权按协议、主机和端口保存到本机 chrome.storage.local 的 visionUploadOrigins；不扩展到其他网站，可在设置页逐站恢复询问。“仅本地 OCR”仍不会上传图像。</p>
-<h2>存储与保留</h2><ul><li>JEV 与普通模型的地址、模型名、能力设置、思考级别、等待上限和 API Key（明文）保存在本机 <code>chrome.storage.local</code>，浏览器重启后仍会恢复，不会同步到云端。</li><li>OCR 阈值、WebGPU 开关、视觉上传确认和禁用站点列表也保存在 <code>chrome.storage.local</code>。</li><li>设置页的“清除本次会话”只清除当前会话缓存；“清除 API Key”会删除会话和本机保存的密钥。</li><li>直答后的截图、OCR 和分片素材会临时保存在后台详情缓存中：最长 10 分钟、最多 8 条，按保留字符串的 UTF-16 大小估算不超过 64 MiB。超限优先回收最近最少使用的条目；单条过大时不缓存。详情成功、清除会话或清除密钥会删除对应缓存，后台重启也会丢失。当前页面脚本还可能保留重试所需截图，页面关闭或刷新后释放；此额度不是整个浏览器进程的内存上限。</li><li>扩展不持久保存网页正文、截图、OCR 内容、题目、答案或模型响应。</li></ul>
+<h2>存储与保留</h2><ul><li>JEV 与普通模型的地址、模型名、能力设置、思考级别、等待上限和 API Key（明文）保存在本机 <code>chrome.storage.local</code>，浏览器重启后仍会恢复，不会同步到云端。</li><li>OCR 阈值、WebGPU 开关、视觉上传确认和禁用站点列表也保存在 <code>chrome.storage.local</code>。</li><li>设置页的“清除本次会话”只清除当前会话缓存；“清除 API Key”会删除会话和本机保存的密钥。</li><li>直答后的截图、OCR 和分片素材会临时保存在后台详情缓存中：最长 10 分钟、最多 8 条，按保留字符串的 UTF-16 大小估算不超过 64 MiB。超限优先回收最近最少使用的条目；单条过大时不缓存，明确提示自动详情不可用，答案和解析仍可查看，不返回无法加载的详情 token。详情成功、清除会话或清除密钥会删除对应缓存，后台重启也会丢失。当前页面脚本还可能保留重试所需截图，页面关闭或刷新后释放；此额度不是整个浏览器进程的内存上限。</li><li>扩展不持久保存网页正文、截图、OCR 内容、题目、答案或模型响应。</li></ul>
 <h2>第三方服务</h2><p>扩展会按用户操作调用用户配置的 JEV 决策 API（例如 <a href="https://typesafe.ai/">TypeSafe</a> 或 <a href="https://openrouter.ai/">OpenRouter</a>），以及用户自行配置的 OpenAI 兼容 API。相应服务的数据处理受其各自政策约束。</p>
 <h2>控制与联系</h2><p>用户可以禁用指定站点、清除 API Key、释放本地 OCR 内存，或卸载扩展。问题可通过 <a href="https://github.com/anyran/jev-swot/issues">GitHub Issues</a> 提交。</p>
 </body></html>

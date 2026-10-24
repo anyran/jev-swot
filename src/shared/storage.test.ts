@@ -52,6 +52,7 @@ describe("storage normalization", () => {
     expect(normalizeSettings({}).jev.requestTimeoutSeconds).toBe(30);
     expect(normalizeSettings({ jev: { requestTimeoutSeconds: 999 } }).jev.requestTimeoutSeconds).toBe(600);
     expect(normalizeSettings({ jev: { requestTimeoutSeconds: -1 } }).jev.requestTimeoutSeconds).toBe(15);
+    expect(normalizeSettings({ jev: { requestTimeoutSeconds: 15.5 } }).jev.requestTimeoutSeconds).toBe(16);
     expect(normalizeSettings({ jev: { requestTimeoutSeconds: "45" } }).jev.requestTimeoutSeconds).toBe(30);
     const settings = normalizeSettings({ jev: { requestTimeoutSeconds: 45 } });
     await setSettings(settings);

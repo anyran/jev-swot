@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import * as ort from "onnxruntime-web/webgpu";
-import { recognitionSize, decodeCtc, detectFormulaLayout, mapBoxToSource, mergeOcrTiles, PaddleOcr, projectQuadPoint, sortTextBoxes, unrotateBox, type OcrResult } from "./ocr";
+import { recognitionBatches, recognitionSize, decodeCtc, detectFormulaLayout, mapBoxToSource, mergeOcrTiles, PaddleOcr, projectQuadPoint, sortTextBoxes, unrotateBox, type OcrResult } from "./ocr";
 
 describe("long screenshot OCR", () => {
   it("preserves long code line proportions beyond 640 pixels", () => {
@@ -8,6 +8,16 @@ describe("long screenshot OCR", () => {
     const extreme = recognitionSize(8000, 24);
     expect(extreme.width).toBe(4096);
     expect(extreme.height).toBeCloseTo(24 * 4096 / 8000, 0);
+  });
+  it("separates long and short OCR rows and bounds the padded input tensor", () => {
+    const boxes = [120, 4096, 160, 150, 140, 130, 170, 180].map((width, id) => ({ id, width, height: 48 }));
+    const batches = recognitionBatches(boxes);
+    expect(batches.map(batch => batch.length).sort((a,b) => a-b)).toEqual([1, 7]);
+    expect(batches.flat().map(box => box.id).sort((a,b) => a-b)).toEqual(boxes.map(box => box.id));
+    const paddedColumns = batches.reduce((sum, batch) => sum + batch.length * Math.max(...batch.map(box => box.width)), 0);
+    expect(paddedColumns).toBeLessThan(8 * 4096 / 3);
+    const wide = recognitionBatches(Array.from({ length: 9 }, () => ({ width: 4096, height: 48 })));
+    expect(wide.every(batch => batch.length <= 2)).toBe(true);
   });
   it("reads native image tiles rather than the overview and merges their global coordinates", async () => {
     const engine = new PaddleOcr();

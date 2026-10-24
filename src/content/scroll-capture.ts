@@ -118,7 +118,7 @@ export async function captureScrollingPage(send: Send, suspend: () => () => void
   } finally {
     try {
       if (target?.element) target.move(originalInnerTop);
-      window.scrollTo({ top: original.y, left: original.x, behavior: "instant" });
+      if (scrollX !== original.x || scrollY !== original.y) window.scrollTo({ top: original.y, left: original.x, behavior: "instant" });
       await paint();
     } finally { document.removeEventListener("keydown", onKey, true); release(); }
   }

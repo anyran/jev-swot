@@ -1,5 +1,9 @@
 import type { DOMRectLike, ExtractedQuestion, VisionImage, WorkerRequest, WorkerResponse } from "../shared/types";
 
+export class SnapshotCaptureError extends Error {
+  constructor(public code: string, message: string) { super(message); }
+}
+
 export interface ViewportSnapshot { imageDataUrl: string; tiles?: VisionImage[]; rect: DOMRectLike; devicePixelRatio: number }
 
 export function waitForPaint(): Promise<void> {
@@ -30,7 +34,7 @@ export async function captureViewportSnapshot(
     const rect = { x: 0, y: 0, width: innerWidth, height: innerHeight };
     const viewport = { x: scrollX, y: scrollY, dpr: devicePixelRatio };
     const response = await send({ type: "CAPTURE_VISIBLE_TAB" });
-    if (!response.ok) throw new Error(response.message);
+    if (!response.ok) throw new SnapshotCaptureError(response.code, response.message);
     if (!response.imageDataUrl) throw new Error("浏览器没有返回当前画面的截图，请重试。");
     if (innerWidth !== rect.width || innerHeight !== rect.height || scrollX !== viewport.x || scrollY !== viewport.y || devicePixelRatio !== viewport.dpr) {
       throw new Error("截图期间页面视口发生变化，请在当前画面稳定后重新识别。");

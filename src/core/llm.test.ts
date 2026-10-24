@@ -653,3 +653,12 @@ describe("bounded generate/validate/feedback loop", () => {
     expect(bodies()[1].messages.at(-1).content).toContain("context");
   });
 });
+
+describe("exhausted model budgets", () => {
+  it("does not report a fictitious zero or one second wait limit", async () => {
+    const { LlmTimeoutError } = await import("./llm");
+    expect(new LlmTimeoutError(0).message).toContain("总等待预算已耗尽");
+    expect(new LlmTimeoutError(-1).message).not.toMatch(/上限 [01] 秒/);
+    expect(new LlmTimeoutError(15_000).message).toContain("15 秒");
+  });
+});

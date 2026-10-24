@@ -14,6 +14,6 @@ export async function activateCurrentTab(type: ActivationType, commandTab?: chro
   try { ready = (await chrome.tabs.sendMessage(tabId, { type: "PING" }, { frameId: 0 }))?.ok === true; }
   catch { /* A page opened before installation needs an initial injection. */ }
   if (!ready) await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, files: ["assets/content.js"] });
-  const response = await chrome.tabs.sendMessage(tabId, { type }, { frameId: 0 }) as ActivationResponse | undefined;
+  const response = await chrome.tabs.sendMessage(tabId, { type, captureAuthorized: true }, { frameId: 0 }) as ActivationResponse | undefined;
   if (!response?.ok) throw new Error(response?.message ?? "网页没有确认框选启动，请刷新题目页面后重试。");
 }

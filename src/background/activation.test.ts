@@ -16,7 +16,7 @@ describe("browser shortcut activation", () => {
     await activateCurrentTab("START_SELECTION");
     expect(query).toHaveBeenCalledWith({ active: true, lastFocusedWindow: true });
     expect(sendMessage).toHaveBeenNthCalledWith(1, 8, { type: "PING" }, { frameId: 0 });
-    expect(sendMessage).toHaveBeenNthCalledWith(2, 8, { type: "START_SELECTION" }, { frameId: 0 });
+    expect(sendMessage).toHaveBeenNthCalledWith(2, 8, { type: "START_SELECTION", captureAuthorized: true }, { frameId: 0 });
     expect(executeScript).not.toHaveBeenCalled();
   });
   it("injects the main frame when an old tab has no live content script", async () => {

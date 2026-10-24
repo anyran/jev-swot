@@ -258,7 +258,7 @@ describe("compact answer summary", () => {
     close(overlay);
   });
 
-  it("loads deferred OCR details even when a preliminary question is present", () => {
+  it("defensively honors a detail token even when a future response includes preliminary text", () => {
     const loadDetails = vi.fn();
     const overlay = new ResultOverlay(vi.fn(), vi.fn(), vi.fn(), vi.fn(), loadDetails);
     overlay.show({ ok: true, question, directAnswer: { answerOptionIds: [], answerLabels: ["B"], explanation: "参考", knowledgePoints: [], uncertainty: "低", model: "test" }, detailToken: "ocr-token" });
@@ -277,6 +277,26 @@ describe("compact answer summary", () => {
     input.value = "☐ A. 3\n☑ B. 4";
     shadow(overlay).querySelector<HTMLButtonElement>('[data-action="retry"]')!.click();
     expect(retry).toHaveBeenCalledWith(expect.objectContaining({ options: [{ id: "option_1", label: "A", text: "3" }, { id: "option_2", label: "B", text: "4" }] }));
+    overlay.dismiss();
+  });
+  it("keeps the answer and explanation available when a large capture cannot retain automatic details", () => {
+    const loadDetails = vi.fn();
+    const overlay = new ResultOverlay(vi.fn(), vi.fn(), vi.fn(), vi.fn(), loadDetails);
+    overlay.show({ ok: true, directAnswer: { answerOptionIds: [], answerLabels: ["B"], explanation: "有效的解析", knowledgePoints: [], uncertainty: "低", model: "test" }, detailsUnavailableReason: "本题截图素材超过详情缓存容量，当前答案和解析仍可查看。" });
+    expect(shadow(overlay).querySelector(".answer-compact")?.textContent).toBe("B");
+    toggleDetails(overlay);
+    expect(loadDetails).not.toHaveBeenCalled();
+    expect(shadow(overlay).querySelector(".warning")?.textContent).toContain("超过详情缓存容量");
+    expect(shadow(overlay).querySelector(".explanation-copy")?.textContent).toBe("有效的解析");
+    expect(shadow(overlay).textContent).not.toContain("点击详情后识别");
+    overlay.dismiss();
+  });
+  it("displays only the question's option labels in recognized details", () => {
+    const overlay = new ResultOverlay(vi.fn(), vi.fn(), vi.fn(), vi.fn());
+    overlay.show({ ok: true, question, directAnswer: { answerOptionIds: [], answerLabels: ["B"], explanation: "解析", knowledgePoints: [], uncertainty: "低", model: "test" } });
+    toggleDetails(overlay);
+    expect(shadow(overlay).querySelector(".recognized-question ol")).toBeNull();
+    expect([...shadow(overlay).querySelectorAll(".recognized-options strong")].map(node => node.textContent)).toEqual(["A", "B"]);
     overlay.dismiss();
   });
   it("loads question details only after opening a vision answer", () => {

@@ -6,6 +6,15 @@ const question: ExtractedQuestion = { source: "dom", questionType: "single", ste
 function root(panel: PageResultsOverlay) { return (panel as unknown as { root: ShadowRoot }).root; }
 
 describe("failed question recovery", () => {
+  it("describes the current screenshot flow in every panel state", () => {
+    const panel = new PageResultsOverlay([{ ...question, stem: "" }], vi.fn(), vi.fn(), vi.fn(), vi.fn(), vi.fn());
+    expect(root(panel).textContent).toContain("当前可见");
+    expect(root(panel).textContent).toContain("前台滚动");
+    expect(root(panel).textContent).not.toMatch(/后台读取|嵌入框架中已经加载|包括屏幕外/);
+    panel.start();
+    expect(root(panel).textContent).toContain("图片题（需要截图识别）");
+    panel.dismiss();
+  });
   it("starts a text batch directly and only once without another confirmation", () => {
     const onStart = vi.fn();
     const panel = new PageResultsOverlay([question, question], onStart, vi.fn(), vi.fn(), vi.fn(), vi.fn());

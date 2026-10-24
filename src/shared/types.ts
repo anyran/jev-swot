@@ -85,7 +85,6 @@ export interface StoredSecrets { typeSafeApiKey?: string; llmApiKey?: string; vi
 export type WorkerRequest =
   | { type: "ANALYZE"; requestId: string; question: ExtractedQuestion; screenshot?: string; screenshotTiles?: VisionImage[]; screenshotRect?: DOMRectLike; devicePixelRatio?: number; visionConsent?: "allow" | "deny"; rememberVisionConsent?: boolean; captureAuthorized: boolean }
   | { type: "START_TOP_PAGE_SCAN" }
-  | { type: "EXPLAIN"; requestId: string; question: ExtractedQuestion; probability: ProbabilityResult }
   | { type: "DIRECT_ANSWER"; requestId: string; question: ExtractedQuestion }
   | { type: "LOAD_DETAILS"; requestId: string; detailToken: string }
   | { type: "CANCEL"; requestId: string }
@@ -102,11 +101,11 @@ export type WorkerRequest =
   | { type: "CLEAR_SESSION" }
   | { type: "CLEAR_API_KEYS" };
 
-export type AnalysisProgressStage = "capture" | "vision" | "ocr-loading" | "ocr-running" | "jev";
+export type AnalysisProgressStage = "capture" | "vision" | "ocr-loading" | "ocr-running" | "jev" | "details-vision" | "details-ocr";
 export type RuntimeProgressMessage = { type: "ANALYZE_PROGRESS"; requestId: string; stage: AnalysisProgressStage; message: string };
 
 export type WorkerResponse =
-  | { ok: true; question?: ExtractedQuestion; probability?: ProbabilityResult; directAnswer?: DirectAnswerResult; explanation?: string; diagnostic?: string; detailToken?: string; preview?: RecognitionPreview; settings?: PersistentSettings; imageDataUrl?: string; tiles?: VisionImage[]; width?: number; height?: number }
+  | { ok: true; question?: ExtractedQuestion; probability?: ProbabilityResult; directAnswer?: DirectAnswerResult; diagnostic?: string; detailToken?: string; detailsUnavailableReason?: string; preview?: RecognitionPreview; settings?: PersistentSettings; imageDataUrl?: string; tiles?: VisionImage[]; width?: number; height?: number }
   | { ok: false; code: string; message: string; recoverable: boolean; question?: ExtractedQuestion; preview?: RecognitionPreview };
 
 export const DEFAULT_SETTINGS: PersistentSettings = {

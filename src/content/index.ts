@@ -1,7 +1,8 @@
 import { elementFromRect, extractFromElement } from "./extract";
 import { ResultOverlay } from "./overlay";
 import { isSelectionShortcut } from "./shortcut";
-import type { ViewportSnapshot } from "./viewport-snapshot";
+import { captureViewportSnapshot, SnapshotCaptureError, type ViewportSnapshot } from "./viewport-snapshot";
+import { requiresRecognitionFallback } from "../core/question";
 import { captureScrollingPage } from "./scroll-capture";
 import { currentPageQuestions } from "./whole-page";
 import { PageResultsOverlay } from "./page-results";
@@ -33,13 +34,18 @@ function initializeContent() {
   const wholePageSnapshots = new WeakMap<ExtractedQuestion, ViewportSnapshot>();
   let domBatch: { results: PageResultsOverlay; requests: Map<string, number>; cancelled: boolean } | undefined;
   let selectionCaptureAuthorized = false;
+  let browserCaptureAuthorized = false;
   let disabledForSite: boolean | undefined;
   let disabledStateReady = refreshDisabledState();
-  const onRuntimeMessage = (message: { type?: string; settings?: PersistentSettings } | RuntimeProgressMessage, _sender: chrome.runtime.MessageSender, sendResponse: (response: unknown) => void) => {
+  const onRuntimeMessage = (message: { type?: string; settings?: PersistentSettings; captureAuthorized?: boolean } | RuntimeProgressMessage, _sender: chrome.runtime.MessageSender, sendResponse: (response: unknown) => void) => {
     if (message.type === "PING") { sendResponse({ ok: true }); return false; }
     if (message.type === "START_PAGE_SCAN") {
       if (window !== window.top) { sendResponse({ ok: false, message: "请在主网页启动识别。" }); return false; }
-      void whenSiteEnabled(() => { void analyzeWholePage(); }).then(ok => sendResponse({ ok, message: ok ? undefined : "当前网站已禁用或扩展暂时不可用，请查看页面提示。" }));
+      void whenSiteEnabled(() => {
+        // Browser commands grant activeTab; a forwarded iframe gesture does not.
+        if ("captureAuthorized" in message && message.captureAuthorized === true) browserCaptureAuthorized = true;
+        void analyzeWholePage(browserCaptureAuthorized);
+      }).then(ok => sendResponse({ ok, message: ok ? undefined : "当前网站已禁用或扩展暂时不可用，请查看页面提示。" }));
       return true;
     }
     if (message.type === "SETTINGS_CHANGED" && "settings" in message && message.settings) {
@@ -48,7 +54,8 @@ function initializeContent() {
     }
     if (message.type === "START_SELECTION") {
       void whenSiteEnabled(() => {
-        selectionCaptureAuthorized = true;
+        if ("captureAuthorized" in message && message.captureAuthorized === true) browserCaptureAuthorized = true;
+        selectionCaptureAuthorized = browserCaptureAuthorized;
         startSelection();
       }).then(ok => sendResponse({ ok: ok && selecting, message: ok ? undefined : "当前网站已禁用或扩展暂时不可用，请查看页面提示。" }));
       return true;
@@ -70,7 +77,7 @@ function initializeContent() {
     // Cancel the page's double-click action synchronously; the settings check
     // below may need to await storage, which is too late for preventDefault.
     event.preventDefault(); event.stopPropagation();
-    void whenSiteEnabled(() => window === window.top ? analyzeWholePage() : requestTopPageScan());
+    void whenSiteEnabled(() => window === window.top ? analyzeWholePage(browserCaptureAuthorized) : requestTopPageScan());
   }
   function onKeyDown(event: KeyboardEvent) {
     if (event.key === "Escape" && activeScrollCapture) { event.preventDefault(); overlay.dismiss(); return; }
@@ -80,7 +87,7 @@ function initializeContent() {
     // injection), keep the same gesture as a reliable in-page fallback.
     if (!isSelectionShortcut(event) || isEditable(event.target) || isExtensionNode(event.target) || disabledForSite !== false) return;
     event.preventDefault(); event.stopPropagation();
-    void whenSiteEnabled(() => { selectionCaptureAuthorized = true; startSelection(); });
+    void whenSiteEnabled(() => { selectionCaptureAuthorized = browserCaptureAuthorized; startSelection(); });
   }
   document.addEventListener("dblclick", onDoubleClick, true);
   document.addEventListener("keydown", onKeyDown, true);
@@ -128,16 +135,16 @@ function initializeContent() {
   }
   function cancelOnEscape(event: KeyboardEvent) { if (event.key === "Escape") { selectionCaptureAuthorized = false; cleanup(); } }
   function cleanup() { selecting = false; selectionBox?.remove(); selectionBox = null; selectionSurface?.remove(); selectionSurface = null; document.documentElement.style.cursor = previousCursor; previousCursor = ""; if (previousFocus?.isConnected) previousFocus.focus({ preventScroll: true }); previousFocus = null; document.removeEventListener("pointerdown", down, true); document.removeEventListener("pointermove", move, true); document.removeEventListener("pointerup", up, true); document.removeEventListener("keydown", cancelOnEscape, true); }
-  function analyzeWholePage() {
+  function analyzeWholePage(captureAuthorized: boolean) {
     if (selecting) cleanup();
     selectionCaptureAuthorized = false;
     const questions = currentPageQuestions();
-    if (questions.length > 1) { analyzeDomQuestions(questions); return; }
+    if (questions.length > 1) { analyzeDomQuestions(questions, captureAuthorized); return; }
     const question = questions[0];
     if (question.warnings.includes("INCOMPLETE_OPTIONS")) wholePageQuestions.add(question);
-    return analyze(question, undefined, true);
+    return analyze(question, undefined, captureAuthorized);
   }
-  function analyzeDomQuestions(questions: ExtractedQuestion[]) {
+  function analyzeDomQuestions(questions: ExtractedQuestion[], captureAuthorized: boolean) {
     overlay.dismiss();
     const batch = { results: undefined as unknown as PageResultsOverlay, requests: new Map<string, number>(), cancelled: false };
     const stop = () => {
@@ -146,12 +153,27 @@ function initializeContent() {
       batch.requests.clear();
       if (domBatch === batch) domBatch = undefined;
     };
-    const run = async (index: number) => {
-      if (batch.cancelled) return;
+    const snapshots = new Map<number, ViewportSnapshot>();
+    const choices = new Map<number, { visionConsent: "allow" | "deny"; rememberVisionConsent: boolean }>();
+    const run = async (index: number, visionConsent?: "allow" | "deny", rememberVisionConsent = false) => {
+      if (batch.cancelled || batch.results.itemAt(index)?.state === "skipped" || [...batch.requests.values()].includes(index)) return;
+      if (visionConsent) choices.set(index, { visionConsent, rememberVisionConsent: visionConsent === "allow" && rememberVisionConsent });
       const requestId = crypto.randomUUID();
       batch.requests.set(requestId, index);
       batch.results.setProgress(index, "正在分析文本题…");
-      const response = await sendWorkerMessage({ type: "ANALYZE", requestId, question: questions[index], captureAuthorized: true }).catch(error => ({ ok: false, code: "UNEXPECTED", message: runtimeErrorMessage(error), recoverable: true })) as WorkerResponse;
+      const question = batch.results.itemAt(index).question;
+      let response: WorkerResponse;
+      try {
+        let snapshot = snapshots.get(index);
+        if (!snapshot && requiresRecognitionFallback(question)) {
+          snapshot = await captureViewportSnapshot(sendWorkerMessage, () => batch.results.suspend());
+          snapshots.set(index, snapshot);
+        }
+        if (snapshot) wholePageSnapshots.set(question, snapshot);
+        if (batch.cancelled) return;
+        response = await sendWorkerMessage({ type: "ANALYZE", requestId, question, captureAuthorized: captureAuthorized || !!snapshot,
+          screenshot: snapshot?.imageDataUrl, devicePixelRatio: snapshot?.devicePixelRatio ?? window.devicePixelRatio, ...choices.get(index) });
+      } catch (error) { response = analysisFailure(error); }
       batch.requests.delete(requestId);
       if (!batch.cancelled) batch.results.setResult(index, response);
     };
@@ -160,10 +182,16 @@ function initializeContent() {
         for (let index = 0; index < questions.length && !batch.cancelled; index++) await run(index);
         if (!batch.cancelled) batch.results.finishScan();
       })();
-    }, index => { void run(index); }, stop, index => {
+    }, (index, consent, rememberSite) => {
+      batch.results.prepareRetry(index);
+      void run(index, consent === "retry" ? undefined : consent, rememberSite);
+    }, stop, index => {
       const item = batch.results.itemAt(index);
-      if (item?.response) overlay.showExisting(item.question, item.response);
-    }, stop);
+      if (item?.response) overlay.showExisting(item.question, item.response, captureAuthorized || wholePageSnapshots.has(item.question));
+    }, stop, undefined, () => {
+      batch.results.dismiss();
+      void whenSiteEnabled(() => { selectionCaptureAuthorized = captureAuthorized; startSelection(); });
+    });
     domBatch = batch;
     batch.results.start();
   }
@@ -183,13 +211,19 @@ function initializeContent() {
         if (sequence !== analysisSequence) return;
         wholePageSnapshots.set(question, snapshot);
         question.sourceRect = snapshot.rect;
+      } else if (!snapshot && requiresRecognitionFallback(question)) {
+        snapshot = await captureViewportSnapshot(sendWorkerMessage, () => overlay.suspend());
+        wholePageSnapshots.set(question, snapshot);
       }
       if (sequence !== analysisSequence) return;
-      response = await sendWorkerMessage({ type: "ANALYZE", requestId, question, screenshot: snapshot?.imageDataUrl, screenshotTiles: snapshot?.tiles, devicePixelRatio: snapshot?.devicePixelRatio ?? window.devicePixelRatio, visionConsent, rememberVisionConsent, captureAuthorized });
+      response = await sendWorkerMessage({ type: "ANALYZE", requestId, question, screenshot: snapshot?.imageDataUrl, screenshotTiles: snapshot?.tiles, devicePixelRatio: snapshot?.devicePixelRatio ?? window.devicePixelRatio, visionConsent, rememberVisionConsent, captureAuthorized: captureAuthorized || !!snapshot });
     } catch (error) {
-      response = { ok: false, code: "UNEXPECTED", message: runtimeErrorMessage(error), recoverable: true };
+      response = analysisFailure(error);
     }
     if (sequence === analysisSequence) { activeRequestId = undefined; overlay.show(response); }
+  }
+  function analysisFailure(error: unknown): WorkerResponse {
+    return { ok: false, code: error instanceof SnapshotCaptureError ? error.code : "UNEXPECTED", message: runtimeErrorMessage(error), recoverable: true };
   }
   function explain(question: ExtractedQuestion, probability: ProbabilityResult) {
     disconnectWorkerPort(explanationPort); explanationPort = undefined; overlay.explanation("");

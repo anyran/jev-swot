@@ -63,7 +63,7 @@ describe("foreground scrolling capture", () => {
     const result = await finish(captureScrollingPage(send, () => vi.fn()));
     expect(result).toMatchObject({ error: expect.objectContaining({ message: "请使用浏览器快捷键" }) });
     expect(scrollPosition).toBe(300);
-    expect(window.scrollTo).not.toHaveBeenCalledWith(expect.objectContaining({ top: 0 }));
+    expect(window.scrollTo).not.toHaveBeenCalled();
   });
   it("restores position and submits no partial image after cancellation", async () => {
     const controller = new AbortController(), normalSend = sender();

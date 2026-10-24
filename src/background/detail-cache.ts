@@ -5,11 +5,10 @@ export class DetailCache<T> {
   private bytes = 0;
   constructor(private maxBytes = 64 * 1024 * 1024, private maxEntries = 8, private ttlMs = 10 * 60 * 1000) {}
 
-  add(value: T): string {
+  add(value: T): string | undefined {
     const token = crypto.randomUUID();
     const bytes = retainedStringBytes(value);
-    // An oversized entry still gets a token so the UI can explain eviction.
-    if (bytes > this.maxBytes) return token;
+    if (bytes > this.maxBytes) return undefined;
     while (this.entries.size && (this.bytes + bytes > this.maxBytes || this.entries.size >= this.maxEntries)) {
       this.delete(this.entries.keys().next().value!);
     }

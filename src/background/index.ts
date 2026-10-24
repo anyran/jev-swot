@@ -1,9 +1,9 @@
 import { askJev } from "../core/typesafe";
-import { AnswerConsistencyError, LlmError, LlmOutputError, LlmTimeoutError, answerWithLlm, answerWithRawText, answerWithVision, directAnswerFromLabels, explainAnswer, recognizeWithVision, streamExplanation, structureOcrText } from "../core/llm";
+import { AnswerConsistencyError, LlmError, LlmOutputError, LlmTimeoutError, answerWithLlm, answerWithRawText, answerWithVision, directAnswerFromLabels, recognizeWithVision, streamExplanation, structureOcrText } from "../core/llm";
 import { groupOcrBoxes, hasQuestionTextConflict, parseOptionLine, parseQuestionText, requiresRecognitionFallback, sanitizeDomQuestion, validateQuestion } from "../core/question";
 import { hasOcrBoundaryEvidence, hasStructuredQuestionFields, normalizeParsed } from "../core/recognition";
 import { getSecrets, getSettings, getVisionUploadOrigins, setSecrets, setVisionUploadOrigin, websiteOrigin } from "../shared/storage";
-import type { DirectAnswerResult, ExtractedQuestion, OcrTextBox, RecognitionPreview, VisionImage, WorkerRequest, WorkerResponse } from "../shared/types";
+import type { AnalysisProgressStage, DirectAnswerResult, ExtractedQuestion, OcrTextBox, RecognitionPreview, VisionImage, WorkerRequest, WorkerResponse } from "../shared/types";
 import { activateCurrentTab, type ActivationType } from "./activation";
 import { whileWorkerActive } from "./keep-alive";
 import { testModelConnections } from "./connection-tests";
@@ -98,7 +98,8 @@ async function registerPersistentContentScript(): Promise<void> {
     if (registered.length) {
       // This script used to be registered for the main frame only. Upgrade an
       // existing persistent registration in place so users who already granted
-      // optional page access also get frame scanning after the extension update.
+      // optional page access can invoke the top-page entry from subframes and
+      // receive settings broadcasts after the extension update.
       if (registered[0].allFrames !== true || (supportsOriginFallback && registered[0].matchOriginAsFallback !== true)) {
         await chrome.scripting.updateContentScripts([{
           id: CONTENT_SCRIPT_ID,
@@ -154,7 +155,7 @@ export async function handle(request: Exclude<WorkerRequest, { type: "OCR" | "CR
   if (request.type === "START_TOP_PAGE_SCAN") {
     if (sender.tab?.id == null) return { ok: false, code: "FRAME_SCAN_UNAVAILABLE", message: "无法确认当前网页标签页。", recoverable: true };
     if (sender.frameId !== 0) {
-      try { await chrome.tabs.sendMessage(sender.tab.id, { type: "START_PAGE_SCAN" }, { frameId: 0 }); }
+      try { await chrome.tabs.sendMessage(sender.tab.id, { type: "START_PAGE_SCAN", captureAuthorized: false }, { frameId: 0 }); }
       catch { return { ok: false, code: "FRAME_SCAN_UNAVAILABLE", message: "无法在主网页中启动整页扫描。", recoverable: true }; }
     }
     return { ok: true };
@@ -224,7 +225,7 @@ export async function handle(request: Exclude<WorkerRequest, { type: "OCR" | "CR
         : /<all_urls>|activeTab/i.test(reason)
         ? "请按整页截图快捷键 Alt + Shift + X（macOS：Command + Shift + X）识别当前画面，浏览器会同时授予本次截图权限。"
         : `浏览器拒绝截取当前网页（${reason}）；请确认网页访问权限已启用后重试。`;
-      return { ok: false, code: "PAGE_CAPTURE_UNAVAILABLE", message, recoverable: true };
+      return { ok: false, code: /<all_urls>|activeTab/i.test(reason) ? "CAPTURE_REQUIRES_SHORTCUT" : "PAGE_CAPTURE_UNAVAILABLE", message, recoverable: true };
     }
   }
   if (request.type === "TEST_CONNECTIONS") {
@@ -248,14 +249,14 @@ export async function handle(request: Exclude<WorkerRequest, { type: "OCR" | "CR
       let question: ExtractedQuestion;
       let preview: RecognitionPreview;
       if (pending.kind === "vision") {
-        sendProgress(sender, request.requestId, "vision", "正在识别详情中的题干和候选项…");
+        sendProgress(sender, request.requestId, "details-vision", "正在识别详情中的题干和候选项…");
         const parsed = await recognizeWithVision(pending.visionImages ?? pending.imageDataUrl, llm, secrets.llmApiKey, controller.signal);
         await cacheCapabilities(settings.llm, "supported", parsed.structuredOutputDetected);
         if (!hasStructuredQuestionFields(parsed)) throw new LlmError("视觉模型没有返回完整题目结构。", undefined, false, false);
         question = normalizeParsed(parsed, pending.baseQuestion, "vision", 0.9);
         preview = { imageDataUrl: pending.imageDataUrl, width: pending.width, height: pending.height, boxes: [], excludedText: parsed.ignoredText?.trim() || undefined };
       } else {
-        sendProgress(sender, request.requestId, "ocr-running", "正在按 OCR 行证据整理题干和候选项…");
+        sendProgress(sender, request.requestId, "details-ocr", "正在按 OCR 行证据整理题干和候选项…");
         const ocrBoxes = pending.ocrBoxes ?? [];
         const structured = await structureOcrText(pending.ocrText ?? "", llm, secrets.llmApiKey, controller.signal, ocrBoxes);
         await cacheCapabilities(settings.llm, undefined, structured.structuredOutputDetected);
@@ -270,12 +271,6 @@ export async function handle(request: Exclude<WorkerRequest, { type: "OCR" | "CR
     } catch (error) {
       return { ok: false, code: controller.signal.aborted ? "CANCELLED" : error instanceof LlmTimeoutError ? "MODEL_TIMEOUT" : "DETAILS_FAILED", message: controller.signal.aborted ? "已取消详情识别。" : messageOf(error), recoverable: true };
     } finally { activeRequests.delete(request.requestId); }
-  }
-  if (request.type === "EXPLAIN") {
-    const host = safeHostname(sender.tab?.url ?? sender.url ?? "");
-    if (hostDisabled(host, settings.disabledHosts)) return { ok: false, code: "SITE_DISABLED", message: "做题 Jev 已在此站点禁用。", recoverable: true };
-    if (!secrets.llmApiKey) return { ok: false, code: "LLM_KEY_MISSING", message: "请先在设置页填写普通模型 API Key。", recoverable: true };
-    return { ok: true, explanation: await explainAnswer(request.question, request.probability, settings.llm, secrets.llmApiKey) };
   }
   if (request.type === "DIRECT_ANSWER") {
     const host = safeHostname(sender.tab?.url ?? sender.url ?? "");
@@ -305,7 +300,7 @@ export async function handle(request: Exclude<WorkerRequest, { type: "OCR" | "CR
   let preview: RecognitionPreview | undefined;
   try {
     if (requiresRecognitionFallback(question)) {
-      if (!request.captureAuthorized) return { ok: false, code: "CAPTURE_REQUIRES_SHORTCUT", message: "这道题需要截图识别。请使用 Alt + 双击整页识别，或使用框选快捷键选择题目。", recoverable: true };
+      if (!request.captureAuthorized) return { ok: false, code: "CAPTURE_REQUIRES_SHORTCUT", message: "这道题需要浏览器截图权限。请按 Alt + Shift + X（macOS：Command + Shift + X），或点击扩展图标后框选题目。", recoverable: true };
       const capabilities = currentCapabilities(settings.llm, secrets);
       const canUseVision = !!secrets.llmApiKey && settings.llm.vision !== "unsupported" && (settings.llm.vision === "supported" || capabilities.visionDetected !== "unsupported");
       const origin = websiteOrigin(sender.tab?.url);
@@ -324,7 +319,7 @@ export async function handle(request: Exclude<WorkerRequest, { type: "OCR" | "CR
       const recognized = await recognizeFallback(question, screenshot, request.devicePixelRatio ?? 1, settings, secrets, request.requestId, controller.signal, request.visionConsent !== "deny", (stage, message) => sendProgress(sender, request.requestId, stage, message), request.screenshotRect, request.screenshotTiles);
       question = recognized.question; preview = recognized.preview;
       if (recognized.directAnswer) {
-        return { ok: true, directAnswer: recognized.directAnswer, detailToken: recognized.detailToken, diagnostic: recognized.diagnostic };
+        return { ok: true, directAnswer: recognized.directAnswer, detailToken: recognized.detailToken, detailsUnavailableReason: recognized.detailsUnavailableReason, diagnostic: recognized.diagnostic };
       }
     }
     if (question.warnings.includes("STRUCTURE_REVIEW_REQUIRED")) {
@@ -370,7 +365,7 @@ export async function handle(request: Exclude<WorkerRequest, { type: "OCR" | "CR
   } finally { activeRequests.delete(request.requestId); }
 }
 
-async function recognizeFallback(base: ExtractedQuestion, screenshot: string, devicePixelRatio: number, settings: Awaited<ReturnType<typeof getSettings>>, secrets: Awaited<ReturnType<typeof getSecrets>>, requestId: string, signal: AbortSignal, allowVision: boolean, progress: (stage: "vision" | "ocr-loading" | "ocr-running", message: string) => void, screenshotRect?: ExtractedQuestion["sourceRect"], screenshotTiles?: VisionImage[]): Promise<{ question: ExtractedQuestion; preview?: RecognitionPreview; directAnswer?: DirectAnswerResult; detailToken?: string; diagnostic?: string }> {
+async function recognizeFallback(base: ExtractedQuestion, screenshot: string, devicePixelRatio: number, settings: Awaited<ReturnType<typeof getSettings>>, secrets: Awaited<ReturnType<typeof getSecrets>>, requestId: string, signal: AbortSignal, allowVision: boolean, progress: (stage: "vision" | "ocr-loading" | "ocr-running", message: string) => void, screenshotRect?: ExtractedQuestion["sourceRect"], screenshotTiles?: VisionImage[]): Promise<{ question: ExtractedQuestion; preview?: RecognitionPreview; directAnswer?: DirectAnswerResult; detailToken?: string; detailsUnavailableReason?: string; diagnostic?: string }> {
   await ensureOffscreen();
   // Long captures already contain native tiles. Their overview is for preview
   // only and must never be cropped or used as the recognition input.
@@ -395,8 +390,8 @@ async function recognizeFallback(base: ExtractedQuestion, screenshot: string, de
       // needs a reliable answer label and explanation; detailed question
       // boundaries are recognized lazily when the user opens the details.
       const directAnswer = answer;
-      const detailToken = rememberDetails({ kind: "vision", imageDataUrl: questionImage, visionImages: Array.isArray(visionImages) ? visionImages : undefined, width: cropped.width, height: cropped.height, baseQuestion: base, directAnswer });
-      return { question: base, directAnswer, detailToken, diagnostic: "视觉模型已直接判断答案；点击详情后再识别题干和候选项。" };
+      const details = rememberDetails({ kind: "vision", imageDataUrl: questionImage, visionImages: Array.isArray(visionImages) ? visionImages : undefined, width: cropped.width, height: cropped.height, baseQuestion: base, directAnswer });
+      return { question: base, directAnswer, ...details, diagnostic: details.detailsUnavailableReason ? undefined : "视觉模型已直接判断答案；点击详情后再识别题干和候选项。" };
     } catch (error) {
       if (signal.aborted) throw error;
       if (error instanceof AnswerConsistencyError || error instanceof LlmOutputError || error instanceof LlmTimeoutError) throw error;
@@ -425,8 +420,8 @@ async function recognizeFallback(base: ExtractedQuestion, screenshot: string, de
   // details can perform that auditable split later on demand.
   if (!secrets.typeSafeApiKey && secrets.llmApiKey && !parsed.warnings.includes("VISION_MODEL_REQUIRED")) {
     const directAnswer = await answerWithRawText(ocr.text, llm, secrets.llmApiKey, signal);
-    const detailToken = rememberDetails({ kind: "ocr", imageDataUrl: questionImage, width: cropped.width, height: cropped.height, baseQuestion: parsed, directAnswer, ocrText: ocr.text, ocrBoxes: (ocr.boxes ?? []) as OcrTextBox[] });
-    return { question: parsed, directAnswer, detailToken, diagnostic: "未配置 JEV，已将 OCR 原文整体交给普通模型判断；点击详情后再拆分题干和候选项。" };
+    const details = rememberDetails({ kind: "ocr", imageDataUrl: questionImage, width: cropped.width, height: cropped.height, baseQuestion: parsed, directAnswer, ocrText: ocr.text, ocrBoxes: (ocr.boxes ?? []) as OcrTextBox[] });
+    return { question: parsed, directAnswer, ...details, diagnostic: details.detailsUnavailableReason ? undefined : "未配置 JEV，已将 OCR 原文整体交给普通模型判断；点击详情后再拆分题干和候选项。" };
   }
   let excludedText = "";
   if (secrets.llmApiKey) {
@@ -456,8 +451,9 @@ async function answerConfirmedQuestion(question: ExtractedQuestion, settings: Aw
   return directAnswer;
 }
 
-function rememberDetails(details: PendingDetails): string {
-  return pendingDetails.add(details);
+function rememberDetails(details: PendingDetails): { detailToken?: string; detailsUnavailableReason?: string } {
+  const detailToken = pendingDetails.add(details);
+  return detailToken ? { detailToken } : { detailsUnavailableReason: "本题截图素材超过详情缓存容量，无法自动加载题干和选项详情；当前答案和解析仍可查看。重新识别同一张大图不会解决此限制，可框选较小的题目区域。" };
 }
 
 function remapDirectAnswer(question: ExtractedQuestion, answer: DirectAnswerResult): DirectAnswerResult {
@@ -529,7 +525,7 @@ function messageOf(error: unknown): string { return (error instanceof Error ? er
 class CaptureError extends Error {
   constructor(message: string, cause: unknown) { const detail = cause instanceof Error ? messageOf(cause) : ""; super(`${message}${detail && !message.includes(detail) ? `（${detail}）` : ""}`); this.name = "CaptureError"; }
 }
-function sendProgress(sender: chrome.runtime.MessageSender, requestId: string, stage: "capture" | "vision" | "ocr-loading" | "ocr-running" | "jev", message: string): void {
+function sendProgress(sender: chrome.runtime.MessageSender, requestId: string, stage: AnalysisProgressStage, message: string): void {
   if (sender.tab?.id == null) return;
   void chrome.tabs.sendMessage(sender.tab.id, { type: "ANALYZE_PROGRESS", requestId, stage, message }).catch(() => undefined);
 }

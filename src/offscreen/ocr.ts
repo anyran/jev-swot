@@ -124,9 +124,9 @@ export class PaddleOcr {
     const output = detResult[this.detector!.outputNames[0]];
     const boxes = probabilityBoxes(output.data as Float32Array, output.dims, crop.width / detImage.width, crop.height / detImage.height).sort((a, b) => b.confidence - a.confidence).slice(0, 256);
     const results: Array<Box & { text: string }> = [];
-    for (let offset = 0; offset < boxes.length; offset += 8) {
+    for (const batchBoxes of recognitionBatches(boxes)) {
       throwIfAborted(signal);
-      const batchBoxes = boxes.slice(offset, offset + 8), lines = batchBoxes.map((box) => resizeForRecognition(perspectiveCrop(crop, box)));
+      const lines = batchBoxes.map((box) => resizeForRecognition(perspectiveCrop(crop, box)));
       const width = Math.max(...lines.map((line) => line.width));
       const tensor = imageTensorBatch(lines.map((line) => padToWidth(line, width)), width, 48);
       const recResult = await this.recognizer!.run({ [this.recognizer!.inputNames[0]]: tensor });
@@ -228,6 +228,29 @@ export function recognitionSize(width: number, height: number): { width: number;
   const scale = Math.min(48 / Math.max(1, height), 4096 / Math.max(1, width));
   return { width: Math.max(16, Math.ceil(width * scale)), height: Math.max(1, Math.round(height * scale)) };
 }
+/** Bucket similar line widths and bound padded input allocation. Reordering is
+ * internal to inference; recognized boxes are sorted into reading order later. */
+export function recognitionBatches<T extends Pick<Box, "width" | "height" | "quad">>(boxes: T[]): T[][] {
+  const buckets = new Map<number, T[]>();
+  for (const box of boxes) {
+    const size = lineDimensions(box);
+    const width = recognitionSize(size.width, size.height).width;
+    const bucket = [320, 640, 1280, 2560, 4096].find(limit => width <= limit)!;
+    const group = buckets.get(bucket) ?? [];
+    group.push(box); buckets.set(bucket, group);
+  }
+  const batches: T[][] = [];
+  for (const [width, group] of buckets) {
+    const count = Math.min(8, Math.max(1, Math.floor(8192 / width)));
+    for (let offset = 0; offset < group.length; offset += count) batches.push(group.slice(offset, offset + count));
+  }
+  return batches;
+}
+function lineDimensions(box: Pick<Box, "width" | "height" | "quad">): { width: number; height: number } {
+  if (!box.quad) return { width: Math.max(1, Math.round(box.width)), height: Math.max(1, Math.round(box.height)) };
+  const [tl, tr, br, bl] = box.quad;
+  return { width: Math.max(1, Math.round(Math.max(distance(tl, tr), distance(bl, br)))), height: Math.max(1, Math.round(Math.max(distance(tl, bl), distance(tr, br)))) };
+}
 function resizeForRecognition(image: ImageData): ImageData {
   const size = recognitionSize(image.width, image.height);
   const resized = resize(image, size.width, size.height);
@@ -285,7 +308,7 @@ function probabilityBoxes(data: Float32Array, dims: readonly number[], sx: numbe
 }
 function perspectiveCrop(image: ImageData, box: Box): ImageData {
   if (!box.quad) return cropRegion(image, box);
-  const [tl,tr,br,bl]=box.quad,width=Math.max(1,Math.round(Math.max(distance(tl,tr),distance(bl,br)))),height=Math.max(1,Math.round(Math.max(distance(tl,bl),distance(tr,br))));
+  const { width, height } = lineDimensions(box);
   const output=new ImageData(width,height);
   for(let y=0;y<height;y++) for(let x=0;x<width;x++){
     const point=projectQuadPoint(box.quad,x/Math.max(1,width-1),y/Math.max(1,height-1));
