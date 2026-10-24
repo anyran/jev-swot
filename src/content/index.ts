@@ -256,6 +256,7 @@ function initializeContent() {
     }
   }
   function applyDisabledState(settings: PersistentSettings) {
+    overlay.setHintStyle(settings.hintStyle);
     const host = location.hostname.toLowerCase();
     disabledForSite = settings.disabledHosts.some((entry) => host === entry || host.endsWith(`.${entry}`));
     if (disabledForSite) stopForDisabledSite();

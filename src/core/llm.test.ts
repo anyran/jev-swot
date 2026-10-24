@@ -482,11 +482,31 @@ describe("compatible provider output recovery", () => {
     await expect(answerWithRawText("哪个是偶数？ A.3 B.4", settings, "secret")).rejects.toThrow("已重试 3 次");
     expect(mock).toHaveBeenCalledTimes(5);
   });
-  it("normalizes separated labels without splitting option text", async () => {
+  it("normalizes separated labels", async () => {
     vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response({ ...answer, answerOptionLabels: "Ａ、Ｂ" })).mockResolvedValueOnce(response({ ...review, answerOptionLabels: ["B", "A"] })));
     expect(await answerWithRawText("选择所有偶数 A.2 B.4 C.3", settings, "secret")).toMatchObject({ answerLabels: ["A", "B"], consistency: "checked" });
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(response({ ...answer, answerOptionLabels: "print(a, b)" })).mockResolvedValueOnce(response({ ...review, answerOptionLabels: ["print(a, b)"] })));
-    expect(await answerWithRawText("请选择代码", settings, "secret")).toMatchObject({ answerLabels: ["print(a, b)"], consistency: "checked" });
+  });
+  it.each(["vision", "ocr"])("repairs option text into letters before displaying an unnumbered %s answer", async (mode) => {
+    const mock = vi.fn()
+      .mockResolvedValueOnce(response({ ...answer, answerOptionLabels: ["print(a, b)"] }))
+      .mockResolvedValueOnce(response({ ...answer, answerOptionLabels: ["A"] }))
+      .mockResolvedValueOnce(response({ ...review, answerOptionLabels: ["A"] }));
+    vi.stubGlobal("fetch", mock);
+    const result = mode === "vision"
+      ? await answerWithVision("data:image/png;base64,AA==", settings, "secret")
+      : await answerWithRawText("请选择代码\nprint(a, b)\nprint(b, a)", settings, "secret");
+    expect(result).toMatchObject({ answerLabels: ["A"], consistency: "checked" });
+    const bodies = mock.mock.calls.map(([, init]) => JSON.parse(init.body));
+    expect(bodies[1].messages.at(-1).content).toContain("不能返回选项全文");
+    expect(bodies[0].messages[0].content).toContain("补 A、B、C、D");
+    expect(bodies[2].messages[0].content).toContain("补 A、B、C、D");
+    expect(mock).toHaveBeenCalledTimes(3);
+  });
+  it("stops after the retry budget when the model keeps returning option text", async () => {
+    const mock = vi.fn(async () => response({ ...answer, answerOptionLabels: ["print(a, b)"] }));
+    vi.stubGlobal("fetch", mock);
+    await expect(answerWithRawText("请选择代码\nprint(a, b)\nprint(b, a)", settings, "secret")).rejects.toThrow("不能返回选项全文");
+    expect(mock).toHaveBeenCalledTimes(4);
   });
   it("feeds truncation back three times and then stops", async () => {
     const mock = vi.fn(async () => raw('{"answerOptionLabels":', "length"));

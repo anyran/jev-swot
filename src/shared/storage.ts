@@ -34,9 +34,12 @@ function text(value: unknown, fallback: string): string { return typeof value ==
 function capability(value: unknown, fallback: "auto" | "supported" | "unsupported"): "auto" | "supported" | "unsupported" {
   return value === "supported" || value === "unsupported" || value === "auto" ? value : fallback;
 }
+function boundedNumber(value: unknown, fallback: number, min: number, max: number): number {
+  return typeof value === "number" && Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback;
+}
 
 export function normalizeSettings(value: unknown): PersistentSettings {
-  const raw = record(value), jev = record(raw.jev), llm = record(raw.llm), threshold = Number(raw.ocrThreshold);
+  const raw = record(value), jev = record(raw.jev), llm = record(raw.llm), hintStyle = record(raw.hintStyle), threshold = Number(raw.ocrThreshold);
   const disabledHosts = Array.isArray(raw.disabledHosts)
     ? [...new Set(raw.disabledHosts.map((host) => typeof host === "string" ? host.trim().toLowerCase().replace(/^\.+|\.+$/g, "") : "").filter(Boolean))]
     : [...DEFAULT_SETTINGS.disabledHosts];
@@ -53,6 +56,11 @@ export function normalizeSettings(value: unknown): PersistentSettings {
       reasoningEffort: REASONING_EFFORTS.includes(llm.reasoningEffort as ReasoningEffort) ? llm.reasoningEffort as ReasoningEffort : DEFAULT_SETTINGS.llm.reasoningEffort,
       requestTimeoutSeconds: timeoutSeconds(llm.requestTimeoutSeconds, 180, 15),
       reviewTimeoutSeconds: timeoutSeconds(llm.reviewTimeoutSeconds, 20, 5)
+    },
+    hintStyle: {
+      fontSize: boundedNumber(hintStyle.fontSize, DEFAULT_SETTINGS.hintStyle.fontSize, 10, 72),
+      opacity: boundedNumber(hintStyle.opacity, DEFAULT_SETTINGS.hintStyle.opacity, 0.05, 1),
+      color: typeof hintStyle.color === "string" && /^#[0-9a-f]{6}$/i.test(hintStyle.color) ? hintStyle.color : "auto"
     },
     ocrThreshold: Number.isFinite(threshold) ? Math.min(0.95, Math.max(0.5, threshold)) : DEFAULT_SETTINGS.ocrThreshold,
     useWebGpu: raw.useWebGpu === true,
@@ -86,10 +94,18 @@ export async function getSecrets(): Promise<StoredSecrets> {
   ]);
   const sessionSecrets = normalizeSecrets(sessionStored.secrets);
   const savedSecrets = normalizeSecrets(localStored.savedSecrets);
+  // Seed only a pristine local-model profile. An explicitly cleared key stays
+  // empty, and a custom provider never receives the local service's default.
+  let defaultLlmKey: string | undefined;
+  if (localStored.savedSecrets === undefined && !sessionSecrets.llmApiKey) {
+    const settings = await getSettings();
+    if (settings.llm.baseUrl === DEFAULT_SETTINGS.llm.baseUrl && settings.llm.model === DEFAULT_SETTINGS.llm.model) defaultLlmKey = "magpie";
+  }
   // Only credentials are restored from the persistent profile. Capability
   // probes are intentionally session-scoped so a model change, a session
   // clear, or a browser restart forces a fresh capability decision.
   return {
+    ...(defaultLlmKey ? { llmApiKey: defaultLlmKey } : {}),
     ...(savedSecrets.typeSafeApiKey ? { typeSafeApiKey: savedSecrets.typeSafeApiKey } : {}),
     ...(savedSecrets.llmApiKey ? { llmApiKey: savedSecrets.llmApiKey } : {}),
     ...sessionSecrets

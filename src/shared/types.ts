@@ -64,9 +64,15 @@ export interface JevSettings {
   endpoint: string;
   model: string;
 }
+export interface HintStyle {
+  fontSize: number;
+  opacity: number;
+  color: string;
+}
 export interface PersistentSettings {
   jev: JevSettings;
   llm: LLMSettings;
+  hintStyle: HintStyle;
   ocrThreshold: number;
   useWebGpu: boolean;
   confirmVisionUpload: boolean;
@@ -117,7 +123,8 @@ export interface EmbeddedFrameScanResult {
 
 export const DEFAULT_SETTINGS: PersistentSettings = {
   jev: { endpoint: "https://api.typesafe.ai/v1/systemone", model: "jev-latest" },
-  llm: { baseUrl: "https://api.openai.com/v1", model: "gpt-4.1-mini", vision: "auto", structuredOutput: "auto", reasoningEffort: "low", requestTimeoutSeconds: 180, reviewTimeoutSeconds: 20 },
+  llm: { baseUrl: "http://127.0.0.1:3425/v1", model: "Auto", vision: "auto", structuredOutput: "auto", reasoningEffort: "low", requestTimeoutSeconds: 180, reviewTimeoutSeconds: 20 },
+  hintStyle: { fontSize: 18, opacity: 0.62, color: "auto" },
   ocrThreshold: 0.72,
   useWebGpu: false,
   confirmVisionUpload: true,

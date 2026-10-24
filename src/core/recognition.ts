@@ -107,14 +107,17 @@ function rebuildFromOcrEvidence(parsed: StructuredWithEvidence, evidence: Bounda
     const lineId = evidence.optionLineIds[index];
     const line = lineById.get(lineId);
     if (!line) continue;
-    const sourceSegments = splitOptionLines(stripExcludedText(line.text, ignoredText));
+    const sourceText = stripExcludedText(line.text, ignoredText);
+    // Split only when the evidence assigns several options to this row.
+    // Code such as print(a, b) can otherwise resemble an inline "b)" label.
+    const sharedRow = evidence.optionLineIds.indexOf(lineId) !== evidence.optionLineIds.lastIndexOf(lineId);
+    const sourceSegments = sharedRow ? splitOptionLines(sourceText) : [sourceText];
     const occurrence = occurrences.get(lineId) ?? 0;
     occurrences.set(lineId, occurrence + 1);
     const segment = sourceSegments[occurrence] ?? sourceSegments[0] ?? "";
     const parsedSegment = parseOptionLine(segment, index);
-    const modelOption = Array.isArray(parsed.options) && parsed.options[index] && typeof parsed.options[index] === "object" ? parsed.options[index] as { label?: unknown; text?: unknown } : undefined;
-    const label = parsedSegment?.label ?? (typeof modelOption?.label === "string" ? modelOption.label : fallbackOptionLabel(index));
-    let text = parsedSegment?.text ?? (typeof modelOption?.text === "string" ? stripExcludedText(modelOption.text, ignoredText) : "");
+    const label = parsedSegment?.label ?? fallbackOptionLabel(index);
+    let text = parsedSegment?.text ?? segment;
     // A line can wrap an option over one or more unclassified OCR rows.  Add
     // only rows between this option and the next option; never pull in an
     // ignored/result or stem row.

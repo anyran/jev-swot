@@ -134,6 +134,28 @@ try {
   await page.goto(`chrome-extension://${extensionId}/options.html`, { waitUntil: "domcontentloaded" });
   const title = await page.$eval("h1", (element) => element.textContent);
   if (title !== "做题 Jev 设置") throw new Error(`Unexpected options title: ${title}`);
+  await page.waitForFunction(() => [...document.querySelectorAll("label")].some(label => label.textContent === "API Key" && label.querySelector("input")?.value === "magpie"));
+  const defaultModel = await page.evaluate(() => Object.fromEntries([...document.querySelectorAll("label")].filter(label => ["Base URL", "模型名称", "API Key"].includes(label.textContent)).map(label => [label.textContent, label.querySelector("input").value])));
+  if (defaultModel["Base URL"] !== "http://127.0.0.1:3425/v1" || defaultModel["模型名称"] !== "Auto" || defaultModel["API Key"] !== "magpie") throw new Error("Local model defaults were not populated");
+  await page.$eval('[name="hintFontSize"]', input => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, "32");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  await page.focus('[name="hintOpacity"]');
+  await page.keyboard.press("End");
+  await page.select('[name="hintColorMode"]', "custom");
+  await page.$eval('[name="hintColor"]', input => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(input, "#cc2233");
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const preview = await page.$eval(".hint-preview span", element => { const style = getComputedStyle(element); return { fontSize: style.fontSize, opacity: style.opacity, color: style.color }; });
+  if (preview.fontSize !== "32px" || preview.opacity !== "1" || preview.color !== "rgb(204, 34, 51)") throw new Error(`Hint preview did not update: ${JSON.stringify(preview)}`);
+  await page.click('button[type="submit"]');
+  await page.waitForFunction(() => document.querySelector(".message")?.textContent.includes("设置已保存"));
+  await page.reload({ waitUntil: "networkidle0" });
+  const savedHintStyle = await page.evaluate(async () => (await chrome.storage.local.get("settings")).settings.hintStyle);
+  if (savedHintStyle.fontSize !== 32 || savedHintStyle.opacity !== 1 || savedHintStyle.color !== "#cc2233") throw new Error("Hint styles were not persisted by the settings form");
+  console.log("Settings smoke: local model defaults, custom hint preview, save and reload passed");
   const commands = await page.evaluate(() => chrome.commands.getAll());
   if (!commands.some((command) => command.name === "select-question") || !commands.some((command) => command.name === "select-question-alt")) throw new Error(`Manifest commands are not registered: ${JSON.stringify(commands)}`);
   console.log(`Smoke: commands registered ${commands.map((command) => `${command.name}=${command.shortcut || "unassigned"}`).join(", ")}`);
@@ -283,6 +305,29 @@ try {
     const frameState = await crossFrame.evaluate(() => ({y:scrollY,events:window.__scrollEvents}));
     if (frameState.y !== 80 || frameState.events !== 0) throw new Error(`Read-only frame scan scrolled: ${JSON.stringify(frameState)}`);
     if (jevRequests !== requestsBefore || jevQuestionStems.slice(stemsBefore).length !== 0 || visionRequests !== visionBefore) throw new Error("Current view was uploaded or hidden DOM questions were sent before consent");
+    await page.evaluate(async () => {
+      const { settings } = await chrome.storage.local.get("settings");
+      await chrome.storage.local.set({ settings: { ...settings, hintStyle: { fontSize: 32, opacity: .25, color: "#cc2233" } } });
+    });
+    await questionPage.waitForFunction(() => {
+      const host = document.querySelector('[data-jev-swot-root="true"]');
+      return host && getComputedStyle(host).getPropertyValue("--jev-hint-font-size") === "32px";
+    });
+    const { nodes: styleNodes } = await pageSession.send("Accessibility.getFullAXTree");
+    const collapse = styleNodes.find(node => node.role?.value === "button" && node.name?.value === "收起详情");
+    const { object: collapseObject } = await pageSession.send("DOM.resolveNode", { backendNodeId: collapse.backendDOMNodeId });
+    const styledHint = await pageSession.send("Runtime.callFunctionOn", {
+      objectId: collapseObject.objectId,
+      functionDeclaration: `function() {
+        const root = this.getRootNode(); this.click();
+        const answer = root.querySelector('.answer-compact');
+        const text = getComputedStyle(answer.querySelector('strong'));
+        return {fontSize:text.fontSize,color:text.color,opacity:getComputedStyle(answer).opacity};
+      }`, returnByValue: true
+    });
+    const hint = styledHint.result.value;
+    if (hint?.fontSize !== "32px" || hint?.opacity !== "0.25" || hint?.color !== "rgb(204, 34, 51)") throw new Error(`Open-page hint styles did not update: ${JSON.stringify(hint)}`);
+    console.log("Settings smoke: saved style broadcast updates rendered text on an already-open page");
     await pageSession.detach();
     await page.evaluate(async () => {
       const stored = await chrome.storage.local.get("settings");

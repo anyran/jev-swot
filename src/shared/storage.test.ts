@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { getSecrets, getSettings, getVisionUploadOrigins, normalizeSecrets, normalizeSettings, setSecrets, setVisionUploadOrigin, websiteOrigin } from "./storage";
+import { getSecrets, getSettings, getVisionUploadOrigins, normalizeSecrets, normalizeSettings, setSecrets, setSettings, setVisionUploadOrigin, websiteOrigin } from "./storage";
 
 describe("storage normalization", () => {
   beforeEach(() => {
@@ -13,7 +13,7 @@ describe("storage normalization", () => {
 
   it("repairs malformed settings without changing safe defaults", () => {
     const settings = normalizeSettings({ llm: { baseUrl: "  ", vision: "invalid" }, ocrThreshold: 10, useWebGpu: "yes", confirmVisionUpload: false, disabledHosts: [" Example.COM ", "example.com", 7, "..."] });
-    expect(settings.llm.baseUrl).toBe("https://api.openai.com/v1");
+    expect(settings.llm.baseUrl).toBe("http://127.0.0.1:3425/v1");
     expect(settings.llm.vision).toBe("auto");
     expect(settings.ocrThreshold).toBe(0.95);
     expect(settings.useWebGpu).toBe(false);
@@ -28,6 +28,25 @@ describe("storage normalization", () => {
     }
     vi.mocked(chrome.storage.local.get).mockImplementationOnce(async () => ({ settings: { llm: { reasoningEffort: "none" } } }));
     expect((await getSettings()).llm.reasoningEffort).toBe("none");
+  });
+  it("loads and saves hint styles, repairing legacy and invalid profiles", async () => {
+    expect(normalizeSettings({}).hintStyle).toEqual({ fontSize: 18, opacity: .62, color: "auto" });
+    expect(normalizeSettings({ hintStyle: { fontSize: 999, opacity: -1, color: "red;display:none" } }).hintStyle).toEqual({ fontSize: 72, opacity: .05, color: "auto" });
+    expect(normalizeSettings({ hintStyle: { fontSize: NaN, opacity: "0.5" } }).hintStyle).toMatchObject({ fontSize: 18, opacity: .62 });
+    const settings = normalizeSettings({ hintStyle: { fontSize: 32, opacity: .8, color: "#123abc" } });
+    await setSettings(settings);
+    expect(chrome.storage.local.set).toHaveBeenCalledWith({ settings });
+    vi.mocked(chrome.storage.local.get).mockImplementationOnce(async () => ({ settings }));
+    expect((await getSettings()).hintStyle).toEqual(settings.hintStyle);
+  });
+  it("uses the local model defaults only before credentials have been saved or cleared", async () => {
+    vi.mocked(chrome.storage.local.get).mockImplementation(async () => ({}));
+    expect((await getSettings()).llm).toMatchObject({ baseUrl: "http://127.0.0.1:3425/v1", model: "Auto" });
+    expect((await getSecrets()).llmApiKey).toBe("magpie");
+    vi.mocked(chrome.storage.local.get).mockImplementation(async (key) => key === "settings" ? { settings: { llm: { baseUrl: "https://custom.example/v1", model: "custom" } } } : {});
+    expect((await getSecrets()).llmApiKey).toBeUndefined();
+    vi.mocked(chrome.storage.local.get).mockImplementation(async () => ({ savedSecrets: {} }));
+    expect((await getSecrets()).llmApiKey).toBeUndefined();
   });
   it("migrates old timeout defaults, retains valid values and clamps malformed durations", () => {
     expect(normalizeSettings({}).llm).toMatchObject({ requestTimeoutSeconds: 180, reviewTimeoutSeconds: 20 });

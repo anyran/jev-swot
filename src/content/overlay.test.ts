@@ -16,6 +16,23 @@ function close(overlay: ResultOverlay) { shadow(overlay).querySelector<HTMLEleme
 function toggleDetails(overlay: ResultOverlay) { shadow(overlay).querySelector<HTMLElement>('[data-action="toggle-details"]')!.click(); }
 
 describe("compact answer summary", () => {
+  it("updates hint style on an existing answer without replacing content or details", () => {
+    const overlay = new ResultOverlay(vi.fn(), vi.fn(), vi.fn(), vi.fn());
+    overlay.show({ ok: true, question, directAnswer: { answerOptionIds: ["option_2"], answerLabels: ["B"], explanation: "4 是偶数。", knowledgePoints: [], uncertainty: "低", model: "test" } });
+    const answer = shadow(overlay).querySelector(".answer-compact");
+    overlay.setHintStyle({ fontSize: 36, opacity: .25, color: "#cc2233" });
+    const host = shadow(overlay).host as HTMLElement;
+    expect(host.style.getPropertyValue("--jev-hint-font-size")).toBe("36px");
+    expect(host.style.getPropertyValue("--jev-hint-opacity")).toBe("0.25");
+    expect(host.style.getPropertyValue("--jev-hint-color")).toBe("#cc2233");
+    expect(shadow(overlay).querySelector(".answer-compact")).toBe(answer);
+    expect(answer?.textContent).toBe("B");
+    toggleDetails(overlay);
+    expect(shadow(overlay).querySelector(".explanation-copy")?.textContent).toBe("4 是偶数。");
+    overlay.setHintStyle({ fontSize: 18, opacity: .62, color: "auto" });
+    expect(host.style.getPropertyValue("--jev-hint-color")).toBe("");
+    close(overlay);
+  });
   it("shows a model timeout and retries only on click with the original capture and consent", () => {
     const retry = vi.fn();
     const overlay = new ResultOverlay(retry, vi.fn(), vi.fn(), vi.fn());

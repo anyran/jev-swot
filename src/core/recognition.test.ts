@@ -17,6 +17,15 @@ const base: ExtractedQuestion = {
 };
 
 describe("recognition normalization", () => {
+  it("assigns letters to unnumbered OCR options using source order and source text", () => {
+    const boxes = ["选择正确的代码", "print(a, b)", "print(b, a)"].map((text, index) => ({ x: 0, y: index * 24, width: 180, height: 10, text, confidence: .95 }));
+    const parsed = normalizeParsed({
+      questionType: "single", stem: "选择正确的代码", options: [{ label: "print(a, b)", text: "changed" }, { label: "print(b, a)", text: "changed again" }],
+      stemLineIds: ["line_1"], optionLineIds: ["line_2", "line_3"], ignoredLineIds: []
+    }, { ...base, options: [] }, "local-ocr", .95, boxes);
+    expect(parsed.options.map(({ label, text }) => [label, text])).toEqual([["A", "print(a, b)"], ["B", "print(b, a)"]]);
+    expect(parsed.warnings).not.toContain("STRUCTURE_REVIEW_REQUIRED");
+  });
   it("keeps DOM context when a structure model returns an empty context", () => {
     const normalized = normalizeParsed({
       questionType: "single",

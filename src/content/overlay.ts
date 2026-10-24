@@ -1,4 +1,4 @@
-import type { DirectAnswerResult, ExtractedQuestion, ProbabilityResult, RecognitionPreview, WorkerResponse } from "../shared/types";
+import type { DirectAnswerResult, ExtractedQuestion, HintStyle, ProbabilityResult, RecognitionPreview, WorkerResponse } from "../shared/types";
 
 function fallbackOptionLabel(index: number): string { return index < 26 ? String.fromCharCode(65 + index) : String(index + 1); }
 export interface AnswerSummary { label: string; uncertain: boolean; detail: string }
@@ -68,6 +68,14 @@ export class ResultOverlay {
   constructor(private retry: (q: ExtractedQuestion, visionConsent?: "allow" | "deny", captureAuthorized?: boolean, rememberSite?: boolean) => void, private explain: (q: ExtractedQuestion, p: ProbabilityResult) => void, private direct: (q: ExtractedQuestion) => void, private cancel: () => void, private loadDetails: (token: string) => void = () => undefined) {
     this.host.dataset.jevSwotRoot = "true";
     this.root = this.host.attachShadow({ mode: "closed" });
+  }
+  setHintStyle(style?: HintStyle) {
+    const fontSize = style && Number.isFinite(style.fontSize) ? Math.min(72, Math.max(10, style.fontSize)) : 18;
+    const opacity = style && Number.isFinite(style.opacity) ? Math.min(1, Math.max(0.05, style.opacity)) : 0.62;
+    this.host.style.setProperty("--jev-hint-font-size", `${fontSize}px`);
+    this.host.style.setProperty("--jev-hint-opacity", String(opacity));
+    if (style && /^#[0-9a-f]{6}$/i.test(style.color)) this.host.style.setProperty("--jev-hint-color", style.color);
+    else this.host.style.removeProperty("--jev-hint-color");
   }
   dismiss() {
     this.host.remove();
@@ -210,7 +218,7 @@ export class ResultOverlay {
       ? `<button type="button" class="details-toggle" data-action="toggle-details" aria-expanded="${this.expanded}" aria-label="${this.expanded ? "收起详情" : "查看详情"}" title="${this.expanded ? "收起详情" : "查看详情"}"><span class="chevron" aria-hidden="true"></span></button>`
       : "";
     const palette = this.nearbyPalette();
-    const paletteStyle = Object.entries(palette).map(([name, value]) => `--jev-${name}:${value}`).join(";");
+    const paletteStyle = Object.entries(palette).map(([name, value]) => `--jev-${name}:${value}`).join(";") + `;--jev-hint-auto-color:${palette.strong.startsWith("rgba(255") ? "#ffffff" : "#000000"}`;
     this.root.innerHTML = loading
       ? `<style>${CSS_TEXT}</style><section class="compact loading" style="left:${this.position.left}px;top:${this.position.top}px;${paletteStyle}"><header role="status" aria-label="正在识别"><span class="spinner" aria-hidden="true"></span><button type="button" class="cancel-icon" data-action="cancel" aria-label="取消识别">×</button></header></section>`
       : `<style>${CSS_TEXT}</style><section class="${this.expanded ? "expanded" : "compact"}" style="left:${this.position.left}px;top:${this.position.top}px;${paletteStyle}"><header><b>做题 Jev</b><span>${toggle}<button data-action="close">×</button></span></header><main>${content}</main></section>`;
@@ -319,9 +327,9 @@ const CSS_TEXT = `
 .remember-site{display:flex;align-items:center;gap:6px;margin:8px 0;font-size:12px}.remember-site input{width:14px;height:14px;margin:0}
 :host{all:initial}
 section{position:fixed;z-index:2147483647;left:12px;top:12px;width:220px;max-width:calc(100vw - 24px);max-height:calc(100vh - 24px);overflow:auto;background:transparent;color:var(--jev-text,#111827);border:0;border-radius:0;box-shadow:none;font:13px/1.4 system-ui,sans-serif;text-shadow:var(--jev-shadow,0 1px 2px rgba(255,255,255,.98),0 -1px 2px rgba(255,255,255,.98),1px 0 2px rgba(255,255,255,.98),-1px 0 2px rgba(255,255,255,.98));transition:opacity .16s ease}
-section.compact{width:max-content;min-width:0;border-radius:0;background:transparent;box-shadow:none;opacity:.62}
-section.compact:hover,section.compact:focus-within{opacity:.96}
-section.compact header{border-bottom:0;padding:4px 6px;gap:4px}
+section.compact{width:max-content;min-width:0;border-radius:0;background:transparent;box-shadow:none}
+section.compact header{border-bottom:0;padding:4px 6px;gap:4px;opacity:.62}
+section.compact:hover header,section.compact:focus-within header{opacity:.96}
 section.compact header>b{display:none}
 section.compact header button{font-size:11px;padding:1px 4px}
 section.compact main{padding:3px 8px 5px}
@@ -338,6 +346,9 @@ header button{background:transparent;border:0;color:var(--jev-text,#111827);font
 main{padding:10px}
 .answer-compact{display:flex;align-items:baseline;white-space:nowrap;overflow:hidden;color:var(--jev-text,#111827)}
 .answer-compact strong{color:var(--jev-strong,#000);font-size:18px;line-height:1.1;overflow:hidden;text-overflow:ellipsis}
+section.compact .answer-compact{opacity:var(--jev-hint-opacity,.62);color:var(--jev-hint-color,var(--jev-hint-auto-color,#000))}
+section.compact .answer-compact strong{font-size:var(--jev-hint-font-size,18px);color:inherit}
+section.compact .answer-compact small{color:inherit}
 .answer-compact[data-uncertain="true"] strong{text-decoration:underline dotted;text-decoration-thickness:1px;text-underline-offset:3px}
 .answer-compact small{color:var(--jev-muted,var(--jev-text,#111827))}
 .row{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(48px,1fr) 52px;gap:8px;align-items:center;margin:9px 0}

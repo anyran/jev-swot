@@ -176,7 +176,7 @@ async function handle(request: Exclude<WorkerRequest, { type: "OCR" | "CROP_IMAG
     return { ok: true };
   }
   if (request.type === "CLEAR_SESSION") { await chrome.storage.session.clear(); pendingDetails.clear(); return { ok: true }; }
-  if (request.type === "CLEAR_API_KEYS") { await chrome.storage.session.clear(); await chrome.storage.local.remove("savedSecrets"); pendingDetails.clear(); return { ok: true }; }
+  if (request.type === "CLEAR_API_KEYS") { await chrome.storage.session.clear(); await chrome.storage.local.set({ savedSecrets: {} }); pendingDetails.clear(); return { ok: true }; }
   if (request.type === "RELEASE_OCR") {
     if (await hasOffscreenDocument()) await chrome.offscreen.closeDocument();
     return { ok: true };
