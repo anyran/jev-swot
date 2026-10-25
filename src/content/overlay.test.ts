@@ -220,7 +220,7 @@ describe("compact answer summary", () => {
       ],
       model: "jev-test"
     };
-    expect(summarizeAnswer(probability)).toEqual({ label: "A、C", uncertain: false, detail: "选择倾向" });
+    expect(summarizeAnswer(probability)).toEqual({ label: "AC", uncertain: false, detail: "选择倾向" });
   });
 
   it("falls back to the two strongest multiple-choice options when none exceeds 50%", () => {
@@ -233,7 +233,7 @@ describe("compact answer summary", () => {
       ],
       model: "jev-test"
     };
-    expect(summarizeAnswer(probability)).toEqual({ label: "A、B", uncertain: true, detail: "暂无过半概率" });
+    expect(summarizeAnswer(probability)).toEqual({ label: "AB", uncertain: true, detail: "暂无过半概率" });
   });
 
   it("marks a multiple-choice probability near the selection threshold as uncertain", () => {

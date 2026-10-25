@@ -186,14 +186,14 @@ export class PageResultsOverlay {
       const sorted = [...probability.options].sort((a, b) => b.probability - a.probability);
       const answer = probability.mode === "single-distribution"
         ? sorted[0]?.label ?? "待确认"
-        : sorted.filter((option) => option.probability >= 0.5).map((option) => option.label).join("、") || "待确认";
+        : sorted.filter((option) => option.probability >= 0.5).map((option) => option.label).join("") || "待确认";
       const options = sorted.map((option) => `<li><b>${escapeHtml(option.label)}</b><span>${(option.probability * 100).toFixed(1)}%</span></li>`).join("");
       result = `<p class="answer">倾向：${escapeHtml(answer)}</p><details><summary>选项概率（${escapeHtml(probability.mode === "single-distribution" ? "单选分布" : "多选独立") }）</summary><ul>${options}</ul><small>${escapeHtml(probability.model)}</small></details><button class="review" data-review="${index}">详情 / 校正</button>`;
     } else if (item.response.directAnswer) {
       const answer = item.response.directAnswer;
       const points = answer.knowledgePoints.length ? `<ul>${answer.knowledgePoints.map((point) => `<li>${escapeHtml(point)}</li>`).join("")}</ul>` : "";
       const warning = answer.consistency === "unverified" ? `<small>${escapeHtml(answer.reviewWarning ?? "未完成复核，仅供参考。")}</small>` : "";
-      result = `<p class="answer">可能答案：${escapeHtml(answer.answerLabels.join("、"))}${answer.consistency === "unverified" ? " · 未复核" : ""}</p>${warning}${item.response.detailsUnavailableReason ? `<p class="error">${escapeHtml(item.response.detailsUnavailableReason)}</p>` : ""}<p>${escapeHtml(answer.explanation)}</p>${points}<small>不确定性：${escapeHtml(answer.uncertainty)}</small><button class="review" data-review="${index}">详情 / 校正</button>`;
+      result = `<p class="answer">可能答案：${escapeHtml(answer.answerLabels.join(""))}${answer.consistency === "unverified" ? " · 未复核" : ""}</p>${warning}${item.response.detailsUnavailableReason ? `<p class="error">${escapeHtml(item.response.detailsUnavailableReason)}</p>` : ""}<p>${escapeHtml(answer.explanation)}</p>${points}<small>不确定性：${escapeHtml(answer.uncertainty)}</small><button class="review" data-review="${index}">详情 / 校正</button>`;
     } else result = `<p class="error">没有收到可显示的分析结果。</p>`;
     return `<article data-item="${index}"><header><b>第 ${index + 1} 题</b><span>${escapeHtml(item.state === "done" ? "完成" : item.state === "failed" ? "需处理" : "")}</span></header><p class="question">${question}</p>${result}</article>`;
   }
