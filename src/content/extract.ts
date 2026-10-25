@@ -62,6 +62,29 @@ function isExcluded(element: Element): boolean {
   for (const node of path) reads?.excluded.set(node, excluded);
   return excluded;
 }
+// Frames stay excluded from DOM text extraction. A visible frame's pixels
+// may still be needed; its own hidden/ad flags and all excluded ancestors apply.
+function relevantPaint(node: Element, clip?: { x: number; y: number; width: number; height: number }, frame = false): boolean {
+  if (!intersects(node, clip)) return false;
+  if (frame ? node.matches(EXCLUDED.replace(",iframe,", ",")) || !!composedParent(node) && isExcluded(composedParent(node)!) : isExcluded(node)) return false;
+  const paintStyle = styleOf(node);
+  if (!frame && !/url\(/i.test(paintStyle.backgroundImage)) return false;
+  if (!visible(node)) return false;
+  for (let parent = composedParent(node); parent; parent = composedParent(parent)) {
+    const style = styleOf(parent);
+    if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse" || style.opacity === "0") return false;
+  }
+  const rect = boundsOf(node);
+  const substantial = (width: number, height: number) => width >= 80 && height >= 40 && width * height >= 160 * 80;
+  if (frame) return substantial(rect.width, rect.height);
+  // The painted image can be a 16px radio glyph on a much larger label.
+  // Use explicit background sizes when available, without fetching image URLs.
+  return (paintStyle.backgroundSize || "auto").split(",").some(layer => {
+    const [x, y = "auto"] = layer.trim().split(/\s+/);
+    const length = (value: string, extent: number) => /^\d+(?:\.\d+)?(?:px|%)$/.test(value) ? parseFloat(value) * (value.endsWith("%") ? extent / 100 : 1) : extent;
+    return substantial(Math.min(rect.width, length(x, rect.width)), Math.min(rect.height, length(y, rect.height)));
+  });
+}
 function queryComposedAll<T extends Element>(root: Element, selector: string): T[] {
   const cached = reads?.queries.get(root)?.get(selector); if (cached) return cached as T[];
   const results = new Set<Element>();
@@ -238,22 +261,14 @@ function isPageQuestionCandidate(element: Element, question: ExtractedQuestion):
  * the smallest valid question roots so a page wrapper containing several
  * questions is never flattened into one probability distribution.
  */
-export function extractPageQuestions(root: Element = document.body, scrollOffset = { x: 0, y: 0 }): PageQuestionCandidate[] {
-  return inReadCache(readCache(), () => {
-    const scan = pageQuestions(root, scrollOffset);
-    let step = scan.next(); while (!step.done) step = scan.next();
-    return step.value;
-  });
-}
-
 /** Per-scan caches never survive a scan or a DOM mutation. Yield between roots
  * so input, cancellation, and paint can run while scanning a large document. */
-export async function extractPageQuestionsAsync(root: Element = document.body, signal?: AbortSignal): Promise<PageQuestionCandidate[]> {
+export async function extractPageQuestions(root: Element = document.body, scrollOffset = { x: 0, y: 0 }, signal?: AbortSignal): Promise<PageQuestionCandidate[]> {
   let cache: ReturnType<typeof readCache>;
   const observer = new MutationObserver(() => { cache = readCache(observer); });
   cache = readCache(observer);
   observer.observe(root, { subtree: true, childList: true, characterData: true, attributes: true });
-  const scan = pageQuestions(root, { x: 0, y: 0 });
+  const scan = pageQuestions(root, scrollOffset);
   try {
     let sliceStart = performance.now();
     for (;;) {
@@ -384,8 +399,8 @@ export function extractFromElement(element: Element, clip?: { x: number; y: numb
   // Alt text such as "option A" or "code screenshot" is not a transcription
   // of the code. Image options must always go through recognition.
   const hasImageOption = dedup.some((node) => visualsWithin(node, clip).length > 0);
-  const hasCssImage = [element, ...queryComposedAll(element, "*")].some(node => intersects(node, clip) && /url\(/i.test(styleOf(node).backgroundImage));
-  const hasEmbeddedFrame = element.matches("iframe,frame") || queryComposedAll(element, "iframe,frame").some(node => intersects(node, clip));
+  const hasCssImage = [element, ...queryComposedAll(element, "*")].some(node => relevantPaint(node, clip));
+  const hasEmbeddedFrame = (element.matches("iframe,frame") ? [element] : queryComposedAll(element, "iframe,frame")).some(node => relevantPaint(node, clip, true));
   const hasRelevantVisual = hasCssImage || hasEmbeddedFrame || visualElements.length > 0 && (VISUAL_CUE.test(`${allText}\n${imageContext}`) || hasUnlabelledVisual || hasImageOption || !stem || options.length < 2);
   const hasFormulaMarkup = element.matches("math,msup,msub,sup,sub,[class*='katex' i],[class*='mathjax' i]") || queryComposedAll(element, "math,msup,msub,sup,sub,[class*='katex' i],[class*='mathjax' i]").length > 0;
   const complete = !!stem && options.length >= 2 && options.every((option) => option.text.trim());

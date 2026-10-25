@@ -6,7 +6,7 @@ import puppeteer from "puppeteer-core";
 
 // Synthetic pages only: exercise the real Chrome layout/screenshot pipeline,
 // without a model service or an extension permission grant.
-const entries = [["Scan", "src/content/whole-page.ts"], ["Capture", "src/content/scroll-capture.ts"], ["Images", "src/offscreen/images.ts"]];
+const entries = [["Scan", "src/content/whole-page.ts"], ["Capture", "src/content/scroll-capture.ts"], ["Images", "src/offscreen/images.ts"], ["Layout", "src/content/capture-layout.ts"], ["Cache", "src/content/snapshot-cache.ts"], ["Prep", "src/offscreen/preprocess.ts"]];
 const bundles = await Promise.all(entries.map(async ([name, entry]) => {
   const result = await build({ configFile: false, logLevel: "silent", build: { write: false, minify: false, lib: { entry: resolve(entry), name, formats: ["iife"] } } });
   return (Array.isArray(result) ? result[0] : result).output.find(item => item.type === "chunk").code;
@@ -47,6 +47,43 @@ try {
   console.log("page scan with 150 open shadow roots:", JSON.stringify(shadowStats));
 
   await page.exposeFunction("captureNative", async () => "data:image/png;base64," + await page.screenshot({ encoding: "base64", type: "png" }));
+  const captureCosts = await page.evaluate(async () => {
+    const layout = new window.Layout.CaptureLayout();
+    const nativeStyle = window.getComputedStyle;
+    let reads = 0; window.getComputedStyle = (...args) => { reads++; return nativeStyle(...args); };
+    const costs = [], tasks = [];
+    const observer = new PerformanceObserver(list=>tasks.push(...list.getEntries().map(entry=>entry.duration))); observer.observe({type:"longtask"});
+    try {
+      for (const root of [...document.querySelectorAll("section")].slice(0, 3)) {
+        const before = reads, start = performance.now();
+        await window.Capture.captureScrollingPage(async request => request.type === "CAPTURE_VISIBLE_TAB"
+          ? { ok: true, imageDataUrl: await window.captureNative() }
+          : window.Images.stitchScrollImages(request.pieces, request.width, request.height, request.viewportWidth), () => () => {}, undefined, root, layout);
+        await new Promise(resolve=>setTimeout(resolve,0));
+        costs.push({ milliseconds: Math.round(performance.now() - start), computedStyleCalls: reads - before, longestTaskMs: Math.round(Math.max(0,...tasks)) }); tasks.length=0;
+      }
+    } finally { observer.disconnect(); layout.dispose(); window.getComputedStyle = nativeStyle; }
+    return costs;
+  });
+  assert.ok(captureCosts[0].computedStyleCalls > 10_000);
+  assert.ok(captureCosts.slice(1).every(cost => cost.computedStyleCalls < 300), "later questions must not rescan document styles");
+  console.log("three question captures with shared layout:", JSON.stringify(captureCosts));
+  const retained = await page.evaluate(() => {
+    const cache = new window.Cache.SnapshotCache(); const keys = Array.from({length:40},()=>({}));
+    for (let q=0;q<40;q++) cache.put(keys[q], {snapshot:{ imageDataUrl:"overview", rect:{x:0,y:0,width:800,height:28800}, devicePixelRatio:1,
+      tiles:Array.from({length:24},(_,i)=>({imageDataUrl:`${q}-${i}-`+"a".repeat(80_000), rect:{x:0,y:i*1200,width:800,height:1200}})) }});
+    const stats = { questions:40, tilesPerQuestion:24, retainedQuestions:cache.size, retainedStringBytes:cache.retainedBytes, oldestReleased:cache.get(keys[0])===undefined };
+    cache.clear(); return stats;
+  });
+  assert.ok(retained.retainedQuestions<=8 && retained.retainedStringBytes<=64*1024*1024 && retained.oldestReleased);
+  console.log("page image retention:",JSON.stringify(retained));
+  const preprocessing = await page.evaluate(() => {
+    const input = new ImageData(2400,2080); input.data.fill(200);
+    const start=performance.now(), output=window.Prep.adaptiveThreshold(input);
+    return { pixels:input.width*input.height, milliseconds:Math.round(performance.now()-start), outputBytes:output.data.byteLength,
+      scratchBytes:input.width*input.height+input.width*4, valid:output.data[0]===255&&output.data.at(-1)===255 };
+  });
+  assert.ok(preprocessing.valid); console.log("5 MP threshold preprocessing:",JSON.stringify(preprocessing));
   const scenarios = [
     { name: "offscreen long question", html: '<div style="height:1000px">other questions</div><section id="target" style="margin-left:120px;width:760px;background:rgb(20,180,80)"><div style="height:1600px">question</div></section><div style="height:900px">other questions</div>', setup: () => { window.scrollTo(0, 320); } },
     { name: "long question inside a scroll panel", html: '<div style="height:250px"></div><div id="panel" style="height:350px;width:820px;margin-left:60px;overflow:auto"><div style="height:500px">other questions</div><section id="target" style="width:760px;height:1700px;background:rgb(20,180,80)">question</section><div style="height:400px">other questions</div></div><div style="height:900px"></div>', setup: () => { document.querySelector("#panel").scrollTop = 120; window.scrollTo(0, 50); } },

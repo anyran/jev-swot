@@ -225,6 +225,17 @@ try {
   if (!ocr?.ok || typeof ocr.text !== "string" || ocr.text.trim().length < 3) throw new Error(`Packaged OCR smoke test failed: ${JSON.stringify(ocr)}`);
   const ocrText = ocr.text.toLowerCase();
   if (!ocrText.includes("even") || !ocrText.includes("3") || !ocrText.includes("4")) throw new Error(`Packaged OCR did not recover the expected test question text: ${JSON.stringify({ text: ocr.text, confidence: ocr.confidence, backend: ocr.backend })}`);
+  const codeOcr = await page.evaluate(async () => {
+    const canvas = document.createElement("canvas"); canvas.width = 1000; canvas.height = 320;
+    const context = canvas.getContext("2d"); context.fillStyle = "white"; context.fillRect(0,0,canvas.width,canvas.height); context.fillStyle="black"; context.font="42px monospace";
+    [["if a == 1:",40],["print(a, 2)",120],["print(3)",40]].forEach(([text,x],i)=>context.fillText(text,x,70+i*85));
+    return chrome.runtime.sendMessage({type:"OCR",imageDataUrl:canvas.toDataURL("image/png"),rect:{x:0,y:0,width:canvas.width,height:canvas.height},devicePixelRatio:1,useWebGpu:false});
+  });
+  const canonical = text => text.normalize("NFKC").replace(/\s+/g,"").toLowerCase();
+  const indented = codeOcr?.boxes?.find(box=>canonical(box.text).includes("print(a,2)"));
+  const outer = codeOcr?.boxes?.find(box=>canonical(box.text).includes("print(3)"));
+  if (!codeOcr?.ok || !indented || !outer || indented.x < outer.x + 40) throw new Error(`Code OCR punctuation/indent evidence regression: ${JSON.stringify({text:codeOcr?.text,boxes:codeOcr?.boxes})}`);
+  console.log(`Packaged code OCR: parentheses/comma preserved, indented line x=${Math.round(indented.x)} vs ${Math.round(outer.x)}, backend=${codeOcr.backend}`);
   if (pageAccessGranted) {
     console.log("Smoke: OCR ready; testing read-only page interaction");
     frameServer = createServer((_request, response) => {

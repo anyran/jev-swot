@@ -1,3 +1,4 @@
+import { CaptureLayout } from "./capture-layout";
 import type { DOMRectLike, ScrollCapturePiece, WorkerRequest, WorkerResponse } from "../shared/types";
 import { captureViewportSnapshot, deepElementFromPoint, waitForPaint, type ViewportSnapshot } from "./viewport-snapshot";
 
@@ -21,7 +22,8 @@ export async function captureQuestionPixels(
   element: Element,
   send: (request: WorkerRequest) => Promise<WorkerResponse>,
   suspend: () => () => void,
-  check: () => void
+  check: () => void,
+  sharedLayout?: CaptureLayout
 ): Promise<ViewportSnapshot> {
   const ancestors: HTMLElement[] = [];
   for (let node: Element | null = element; node && node !== document.body && node !== document.documentElement; node = parentOf(node)) if (node instanceof HTMLElement) ancestors.push(node);
@@ -42,14 +44,12 @@ export async function captureQuestionPixels(
     });
   }
   const nodes: Element[] = [];
-  const collect = (root: Document | ShadowRoot) => {
+  const collect = (root: Element | ShadowRoot) => {
     for (const node of root.querySelectorAll("*")) { nodes.push(node); if (node.shadowRoot) collect(node.shadowRoot); }
   };
-  collect(document);
-  const fixed = nodes.filter(node => {
-    if (node.closest("[data-jev-swot-root]") || belongsTo(element, node)) return false;
-    const style = getComputedStyle(node); return style.position === "fixed" || style.position === "sticky";
-  });
+  collect(element); if (element.shadowRoot) collect(element.shadowRoot);
+  const layout = sharedLayout ?? new CaptureLayout();
+  const blockerList = async () => (await layout.blockers(check)).filter(node => !belongsTo(element, node));
   const resume = suspend();
   const pieces: ScrollCapturePiece[] = [];
   try {
@@ -81,6 +81,7 @@ export async function captureQuestionPixels(
             behavior: "instant"
           });
         }
+        let fixed = await blockerList();
         let inset = 0;
         for (const node of fixed) {
           const rect = node.getBoundingClientRect();
@@ -91,6 +92,7 @@ export async function captureQuestionPixels(
         await waitForPaint(); await new Promise(resolve => setTimeout(resolve, 150)); check();
         const current = element.getBoundingClientRect();
         if (!element.isConnected || Math.abs((self ? self.scrollWidth : current.width) - size.width) > 1 || Math.abs((self ? self.scrollHeight : current.height) - size.height) > 1 || innerWidth !== original.width || innerHeight !== original.height || devicePixelRatio !== original.dpr) throw new Error("截图期间题目尺寸发生变化，请等待加载完成后重新扫描。");
+        fixed = await blockerList();
         const start = origin();
         let area: DOMRectLike = intersection({ x: 0, y: 0, width: innerWidth, height: innerHeight }, { ...start, ...size });
         for (const node of ancestors) {
@@ -144,6 +146,6 @@ export async function captureQuestionPixels(
       for (const { node, x, y } of saved) if (node.scrollLeft !== x || node.scrollTop !== y) node.scrollTo({ left: x, top: y, behavior: "instant" });
       if (scrollX !== original.x || scrollY !== original.y) window.scrollTo({ left: original.x, top: original.y, behavior: "instant" });
       await waitForPaint();
-    } finally { resume(); }
+    } finally { if (!sharedLayout) layout.dispose(); resume(); }
   }
 }

@@ -1,6 +1,6 @@
 import { sanitizeDomQuestion } from "../core/question";
 import type { DOMRectLike, ExtractedQuestion } from "../shared/types";
-import { extractPageQuestions, extractPageQuestionsAsync, type PageQuestionCandidate } from "./extract";
+import { extractPageQuestions, type PageQuestionCandidate } from "./extract";
 import { deepElementFromPoint, viewportQuestion } from "./viewport-snapshot";
 
 const captureElements = new WeakMap<ExtractedQuestion, Element>();
@@ -76,12 +76,9 @@ function prepare(candidates: PageQuestionCandidate[]): ExtractedQuestion[] {
   if (!questions.length || (questions.length === 1 && captureElements.has(questions[0]))) return [viewportQuestion()];
   return questions;
 }
-export function currentPageQuestions(): ExtractedQuestion[] {
-  try { return prepare(extractPageQuestions()); } catch { return [viewportQuestion()]; }
-}
 export async function scanPageQuestions(signal?: AbortSignal): Promise<ExtractedQuestion[]> {
   try {
-    const candidates = await extractPageQuestionsAsync(document.body, signal);
+    const candidates = await extractPageQuestions(document.body, undefined, signal);
     if (signal?.aborted) throw new DOMException("已取消页面扫描。", "AbortError");
     return prepare(candidates);
   } catch (error) {

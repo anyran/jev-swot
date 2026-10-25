@@ -96,6 +96,7 @@ export class PageResultsOverlay {
   cancel() {
     if (this.cancelled) return;
     this.cancelled = true;
+    this.scanning = false; this.scanFinished = true;
     try { this.onCancel(); }
     catch { /* A stale extension context cannot prevent local cancellation. */ }
     this.items.forEach((item) => {
@@ -179,7 +180,7 @@ export class PageResultsOverlay {
         : response?.code !== "VISION_CONSENT_REQUIRED"
         ? `<div class="actions"><button data-retry="${index}" data-consent="retry">重新尝试这道题</button>${this.onSelect ? `<button data-select="${index}">框选当前可见题目</button>` : ""}<button data-skip="${index}">跳过这道题</button></div><small>单题失败不会阻止其他题目。框选截图若需浏览器授权，可点击扩展图标或使用浏览器快捷键。</small>`
         : `<button data-skip="${index}">跳过这道题</button>`;
-      result = `<p class="error">${escapeHtml(response?.message ?? item.message ?? "分析失败")}</p>${consent}${recovery}`;
+      result = `<p class="error">${escapeHtml(response?.message ?? item.message ?? "分析失败")}</p>${consent}${recovery}${!this.cancelled && response?.code === "SNAPSHOT_RELEASED" ? `<button data-review="${index}">详情 / 手工校正</button>` : ""}`;
     } else if (item.response.probability) {
       const probability = item.response.probability;
       const sorted = [...probability.options].sort((a, b) => b.probability - a.probability);

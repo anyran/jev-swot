@@ -1,7 +1,9 @@
+import { SnapshotCache } from "./snapshot-cache";
+import { CaptureLayout } from "./capture-layout";
 import { elementFromRect, extractFromElement } from "./extract";
 import { ResultOverlay } from "./overlay";
 import { isSelectionShortcut } from "./shortcut";
-import { captureViewportSnapshot, viewportQuestion, SnapshotCaptureError, type ViewportSnapshot } from "./viewport-snapshot";
+import { captureViewportSnapshot, viewportQuestion, SnapshotCaptureError } from "./viewport-snapshot";
 import { requiresRecognitionFallback } from "../core/question";
 import { captureScrollingPage } from "./scroll-capture";
 import { questionCaptureElement, scanPageQuestions } from "./whole-page";
@@ -25,14 +27,16 @@ function initializeContent() {
   let previousFocus: HTMLElement | null = null;
   let start = { x: 0, y: 0 };
   let previousCursor = "";
-  const overlay = new ResultOverlay(analyze, explain, directAnswer, cancelActive, loadDetails);
+  const imageCache = new SnapshotCache();
+  const overlay = new ResultOverlay(retryAnalysis, explain, directAnswer, () => { cancelActive(); imageCache.clear(); }, loadDetails);
   let analysisSequence = 0;
   let activeRequestId: string | undefined;
   let activeScrollCapture: AbortController | undefined;
   let activePageScan: AbortController | undefined;
   let explanationPort: chrome.runtime.Port | undefined;
   const wholePageQuestions = new WeakSet<ExtractedQuestion>();
-  const wholePageSnapshots = new WeakMap<ExtractedQuestion, ViewportSnapshot>();
+  const seenSnapshots = new WeakSet<ExtractedQuestion>();
+  const captureSources = new WeakMap<ExtractedQuestion, ExtractedQuestion>();
   let domBatch: { results: PageResultsOverlay; requests: Map<string, number>; captures: Map<number, AbortController>; cancelled: boolean } | undefined;
   let selectionCaptureAuthorized = false;
   let browserCaptureAuthorized = false;
@@ -81,8 +85,8 @@ function initializeContent() {
     void whenSiteEnabled(() => window === window.top ? analyzeWholePage(browserCaptureAuthorized) : requestTopPageScan());
   }
   function onKeyDown(event: KeyboardEvent) {
-    if (event.key === "Escape" && domBatch?.captures.size) { event.preventDefault(); domBatch.results.cancel(); return; }
-    if (event.key === "Escape" && (activeScrollCapture || activePageScan)) { event.preventDefault(); overlay.dismiss(); return; }
+    if (event.key === "Escape" && (domBatch?.captures.size || domBatch?.requests.size)) { event.preventDefault(); domBatch.results.cancel(); return; }
+    if (event.key === "Escape" && (activeScrollCapture || activePageScan || activeRequestId)) { event.preventDefault(); overlay.dismiss(); return; }
     // Chrome may leave a suggested command unassigned when Ctrl/Command+Shift+Y
     // conflicts with the browser or another extension.  Once this content
     // script is present (persistent optional page access or an activeTab
@@ -141,6 +145,7 @@ function initializeContent() {
     if (selecting) cleanup();
     selectionCaptureAuthorized = false;
     cancelActive();
+    imageCache.clear();
     const controller = new AbortController(); activePageScan = controller;
     overlay.loading(viewportQuestion(), captureAuthorized);
     let questions: ExtractedQuestion[];
@@ -155,41 +160,65 @@ function initializeContent() {
   }
   function analyzeDomQuestions(questions: ExtractedQuestion[], captureAuthorized: boolean) {
     overlay.dismiss();
-    const batch = { results: undefined as unknown as PageResultsOverlay, requests: new Map<string, number>(), captures: new Map<number, AbortController>(), cancelled: false };
+    const layout = new CaptureLayout();
+    const batch = { inFlight: new Set<number>(), results: undefined as unknown as PageResultsOverlay, requests: new Map<string, number>(), captures: new Map<number, AbortController>(), cancelled: false };
     const stop = () => {
       batch.cancelled = true;
+      layout.dispose();
+      questions.forEach(question => imageCache.delete(question));
+      waiting.splice(0).forEach(resolve => resolve(false));
       batch.captures.forEach(controller => controller.abort());
       for (const requestId of batch.requests.keys()) void sendWorkerMessage({ type: "CANCEL", requestId }).catch(() => undefined);
       batch.requests.clear();
       if (domBatch === batch) domBatch = undefined;
     };
-    const snapshots = new Map<number, ViewportSnapshot>();
+    let running = false;
+    const waiting: Array<(start: boolean) => void> = [];
+    const acquire = () => {
+      if (!running) { running = true; return Promise.resolve(true); }
+      return new Promise<boolean>(resolve => waiting.push(resolve));
+    };
+    const release = () => { const next = waiting.shift(); if (next) next(!batch.cancelled); else running = false; };
     const choices = new Map<number, { visionConsent: "allow" | "deny"; rememberVisionConsent: boolean }>();
     const run = async (index: number, visionConsent?: "allow" | "deny", rememberVisionConsent = false) => {
-      if (batch.cancelled || batch.results.itemAt(index)?.state === "skipped" || [...batch.requests.values()].includes(index)) return;
+      if (batch.cancelled || batch.results.itemAt(index)?.state === "skipped" || batch.inFlight.has(index)) return;
       if (visionConsent) choices.set(index, { visionConsent, rememberVisionConsent: visionConsent === "allow" && rememberVisionConsent });
+      batch.inFlight.add(index);
+      // Queued retries retain only their index; acquire pixels after the slot.
+      batch.results.setProgress(index, "等待处理这道题…");
+      if (!await acquire()) { batch.inFlight.delete(index); return; }
+      if (batch.cancelled || batch.results.itemAt(index)?.state === "skipped") { batch.inFlight.delete(index); release(); return; }
       const requestId = crypto.randomUUID();
       batch.requests.set(requestId, index);
       batch.results.setProgress(index, "正在分析这道题…");
       const question = batch.results.itemAt(index).question;
       let response: WorkerResponse;
-      let snapshot = snapshots.get(index);
+      const original = questions[index];
+      let snapshot = imageCache.get(original)?.snapshot;
       try {
+        if (!snapshot && seenSnapshots.has(original) && requiresRecognitionFallback(question)) throw releasedSnapshot();
         if (!snapshot && requiresRecognitionFallback(question)) {
           const controller = new AbortController(); batch.captures.set(index, controller);
-          try { snapshot = await captureScrollingPage(sendWorkerMessage, () => batch.results.suspend(), controller.signal, questionCaptureElement(question)); }
+          try { snapshot = await captureScrollingPage(sendWorkerMessage, () => batch.results.suspend(), controller.signal, questionCaptureElement(original) ?? questionCaptureElement(question), layout); }
           finally { batch.captures.delete(index); }
           if (snapshot.pageRect) { question.sourceRect = snapshot.pageRect; question.sourceClipRect = snapshot.pageClipRect; question.coordinateSpace = "document"; }
           else { question.sourceRect = snapshot.rect; question.coordinateSpace = undefined; }
-          snapshots.set(index, snapshot);
+          if (batch.cancelled) return;
+          seenSnapshots.add(original);
+          imageCache.put(original, { snapshot });
         }
-        if (snapshot) wholePageSnapshots.set(question, snapshot);
+        if (snapshot) imageCache.alias(original, question);
         if (batch.cancelled) return;
         response = await sendWorkerMessage({ type: "ANALYZE", requestId, question, captureAuthorized: captureAuthorized || !!snapshot,
           screenshot: snapshot?.imageDataUrl, screenshotTiles: snapshot?.tiles, screenshotRect: snapshot?.pageRect ? snapshot.rect : undefined, devicePixelRatio: snapshot?.devicePixelRatio ?? window.devicePixelRatio, ...choices.get(index) });
       } catch (error) { response = analysisFailure(error); }
-      batch.requests.delete(requestId);
-      if (!batch.cancelled) { if (snapshot && response.question) wholePageSnapshots.set(response.question, snapshot); batch.results.setResult(index, response); }
+      finally { batch.requests.delete(requestId); batch.inFlight.delete(index); release(); }
+      if (!batch.cancelled) {
+        const { preview, ...result } = response;
+        if (snapshot || preview) imageCache.put(original, { snapshot, preview });
+        if (response.question) { captureSources.set(response.question, original); imageCache.alias(original, response.question); if (seenSnapshots.has(original)) seenSnapshots.add(response.question); }
+        batch.results.setResult(index, result);
+      }
     };
     batch.results = new PageResultsOverlay(questions, () => {
       void (async () => {
@@ -197,11 +226,20 @@ function initializeContent() {
         if (!batch.cancelled) batch.results.finishScan();
       })();
     }, (index, consent, rememberSite) => {
+      if (batch.cancelled || batch.inFlight.has(index)) return;
       batch.results.prepareRetry(index);
+      // An explicit retry can capture again, with the old upload choice cleared.
+      // A late allow/deny click must never authorize a different fresh image.
+      if (consent === "retry" && !imageCache.get(questions[index])?.snapshot) {
+        seenSnapshots.delete(questions[index]); choices.delete(index);
+      }
       void run(index, consent === "retry" ? undefined : consent, rememberSite);
     }, stop, index => {
       const item = batch.results.itemAt(index);
-      if (item?.response) overlay.showExisting(item.question, item.response, captureAuthorized || wholePageSnapshots.has(item.question));
+      if (item?.response) {
+        const retained = imageCache.get(questions[index]);
+        overlay.showExisting(item.question, { ...item.response, preview: retained?.preview }, captureAuthorized || !!retained?.snapshot);
+      }
     }, stop, undefined, () => {
       batch.results.dismiss();
       void whenSiteEnabled(() => { selectionCaptureAuthorized = captureAuthorized; startSelection(); });
@@ -212,29 +250,49 @@ function initializeContent() {
   function requestTopPageScan() {
     void sendWorkerMessage({ type: "START_TOP_PAGE_SCAN" }).catch(() => undefined);
   }
+  function retryAnalysis(question: ExtractedQuestion, visionConsent?: "allow" | "deny", captureAuthorized = false, rememberSite = false) {
+    if (visionConsent === undefined && !imageCache.get(question)?.snapshot) seenSnapshots.delete(question);
+    return analyze(question, visionConsent, captureAuthorized, rememberSite);
+  }
   async function analyze(question: ExtractedQuestion, visionConsent?: "allow" | "deny", captureAuthorized = false, rememberVisionConsent = false) {
-    cancelActive(); const sequence = ++analysisSequence, requestId = crypto.randomUUID(); activeRequestId = requestId; overlay.loading(question, captureAuthorized, visionConsent);
+    const retained = imageCache.get(question);
+    cancelActive();
+    if (retained) imageCache.put(question, retained);
+    const sequence = ++analysisSequence, requestId = crypto.randomUUID(); activeRequestId = requestId; overlay.loading(question, captureAuthorized, visionConsent);
     let response: WorkerResponse;
-    let snapshot = wholePageSnapshots.get(question);
+    let snapshot = retained?.snapshot;
+    const source = captureSources.get(question) ?? question;
+    const captureElement = questionCaptureElement(source) ?? questionCaptureElement(question);
     try {
-      if (wholePageQuestions.has(question) && !snapshot) {
+      if (!snapshot && seenSnapshots.has(question) && requiresRecognitionFallback(question)) throw releasedSnapshot();
+      if (!snapshot && requiresRecognitionFallback(question) && (wholePageQuestions.has(source) || captureElement)) {
         const controller = new AbortController();
         activeScrollCapture = controller;
-        try { snapshot = await captureScrollingPage(sendWorkerMessage, () => overlay.suspend(), controller.signal); }
+        try { snapshot = await captureScrollingPage(sendWorkerMessage, () => overlay.suspend(), controller.signal, captureElement); }
         finally { if (activeScrollCapture === controller) activeScrollCapture = undefined; }
         if (sequence !== analysisSequence) return;
-        wholePageSnapshots.set(question, snapshot);
-        question.sourceRect = snapshot.rect;
+        seenSnapshots.add(question); imageCache.put(question, { snapshot });
+        question.sourceRect = snapshot.pageRect ?? snapshot.rect;
+        question.sourceClipRect = snapshot.pageClipRect;
+        question.coordinateSpace = snapshot.pageRect ? "document" : undefined;
       } else if (!snapshot && requiresRecognitionFallback(question)) {
         snapshot = await captureViewportSnapshot(sendWorkerMessage, () => overlay.suspend());
-        wholePageSnapshots.set(question, snapshot);
+        if (sequence !== analysisSequence) return;
+        seenSnapshots.add(question); imageCache.put(question, { snapshot });
       }
       if (sequence !== analysisSequence) return;
       response = await sendWorkerMessage({ type: "ANALYZE", requestId, question, screenshot: snapshot?.imageDataUrl, screenshotTiles: snapshot?.tiles, screenshotRect: snapshot?.pageRect ? snapshot.rect : undefined, devicePixelRatio: snapshot?.devicePixelRatio ?? window.devicePixelRatio, visionConsent, rememberVisionConsent, captureAuthorized: captureAuthorized || !!snapshot });
     } catch (error) {
       response = analysisFailure(error);
     }
-    if (sequence === analysisSequence) { if (snapshot && response.question) wholePageSnapshots.set(response.question, snapshot); activeRequestId = undefined; overlay.show(response); }
+    if (sequence === analysisSequence) {
+      if (snapshot || response.preview) imageCache.put(question, { snapshot, preview: response.preview });
+      if (response.question) { captureSources.set(response.question, source); imageCache.alias(question, response.question); if (seenSnapshots.has(question)) seenSnapshots.add(response.question); }
+      activeRequestId = undefined; overlay.show(response);
+    }
+  }
+  function releasedSnapshot() {
+    return new SnapshotCaptureError("SNAPSHOT_RELEASED", "这道题的原截图已过期或因缓存容量限制被释放，尚未上传新的截图。可重新尝试以再次截图并确认授权；素材过大时请框选较小范围或手工输入题目。");
   }
   function analysisFailure(error: unknown): WorkerResponse {
     return { ok: false, code: error instanceof SnapshotCaptureError ? error.code : "UNEXPECTED", message: runtimeErrorMessage(error), recoverable: true };

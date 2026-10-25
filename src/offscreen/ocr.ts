@@ -1,3 +1,4 @@
+import { adaptiveThreshold, ocrCropSize } from "./preprocess";
 import * as ort from "onnxruntime-web/webgpu";
 import { groupOcrBoxes, inferVisualWarnings, parseOptionLine } from "../core/question";
 import { bitmapRect, imageTiles } from "./images";
@@ -6,7 +7,6 @@ import type { DOMRectLike, RecognitionWarning, VisionImage } from "../shared/typ
 interface Point { x: number; y: number }
 interface Box { x: number; y: number; width: number; height: number; confidence: number; quad?: [Point, Point, Point, Point]; lowConfidenceRatio?: number }
 export interface OcrResult { text: string; confidence: number; warnings: RecognitionWarning[]; boxes: Array<Box & { text: string }>; backend: "wasm" | "webgpu"; rotation?: 0 | 90 | -90 }
-const MAX_CROP_PIXELS = 5_000_000;
 // Offscreen inference already runs outside the page. Avoid pthread/proxy worker
 // URLs and cross-origin-isolation assumptions in the extension document.
 ort.env.wasm.numThreads = 1;
@@ -91,19 +91,18 @@ export class PaddleOcr {
   }
   private async recognizeCrop(crop: ImageData, cropScale: number, signal?: AbortSignal): Promise<OcrResult> {
     const candidates = [() => crop, () => enhanceGrayscale(crop), () => adaptiveThreshold(crop)];
-    const attempts: OcrResult[] = [];
+    let best: OcrResult | undefined;
     for (const candidate of candidates) {
       throwIfAborted(signal);
       const attempt = await this.recognizeVariant(candidate(), 0, signal);
-      attempts.push(attempt);
+      if (!best || qualityScore(attempt) > qualityScore(best)) best = attempt;
       if (attempt.confidence >= 0.85 && !attempt.warnings.includes("LOW_OCR_CONFIDENCE")) break;
     }
-    let best = attempts.reduce((winner, attempt) => qualityScore(attempt) > qualityScore(winner) ? attempt : winner);
+    if (!best) throw new Error("OCR 没有返回识别结果。");
     if (best.confidence < 0.62 && crop.height > crop.width * 1.35) {
-      const rotations = [rotateImage(crop, 90), rotateImage(crop, -90)];
-      for (const [index, rotated] of rotations.entries()) {
+      for (const degrees of [90, -90] as const) {
         throwIfAborted(signal);
-        const attempt = await this.recognizeVariant(rotated, index === 0 ? 90 : -90, signal);
+        const attempt = await this.recognizeVariant(rotateImage(crop, degrees), degrees, signal);
         if (qualityScore(attempt) > qualityScore(best)) best = attempt;
       }
     }
@@ -191,18 +190,6 @@ function enhanceGrayscale(image: ImageData): ImageData {
   }
   return output;
 }
-function adaptiveThreshold(image: ImageData): ImageData {
-  const gray = enhanceGrayscale(image), output = new ImageData(image.width, image.height), radius = 8;
-  const integral = new Float64Array((image.width + 1) * (image.height + 1));
-  for (let y = 1; y <= image.height; y++) for (let x = 1, row = 0; x <= image.width; x++) { row += gray.data[((y - 1) * image.width + x - 1) * 4]; integral[y * (image.width + 1) + x] = integral[(y - 1) * (image.width + 1) + x] + row; }
-  for (let y = 0; y < image.height; y++) for (let x = 0; x < image.width; x++) {
-    const x0=Math.max(0,x-radius),x1=Math.min(image.width-1,x+radius),y0=Math.max(0,y-radius),y1=Math.min(image.height-1,y+radius),stride=image.width+1;
-    const local=(integral[(y1+1)*stride+x1+1]-integral[y0*stride+x1+1]-integral[(y1+1)*stride+x0]+integral[y0*stride+x0])/((x1-x0+1)*(y1-y0+1));
-    const value=gray.data[(y*image.width+x)*4] < local-10 ? 0 : 255, offset=(y*image.width+x)*4;
-    output.data[offset]=output.data[offset+1]=output.data[offset+2]=value; output.data[offset+3]=255;
-  }
-  return output;
-}
 function rotateImage(image: ImageData, degrees: 90 | -90): ImageData {
   const source=new OffscreenCanvas(image.width,image.height),target=new OffscreenCanvas(image.height,image.width);source.getContext("2d")!.putImageData(image,0,0);const ctx=target.getContext("2d")!;ctx.translate(target.width/2,target.height/2);ctx.rotate(degrees*Math.PI/180);ctx.drawImage(source,-image.width/2,-image.height/2);return ctx.getImageData(0,0,target.width,target.height);
 }
@@ -213,8 +200,8 @@ function cropBitmap(bitmap: ImageBitmap, rect: DOMRectLike, dpr: number): { imag
   const right = Math.max(x + 1, Math.min(bitmap.width, Math.round((rect.x + rect.width) * dpr)));
   const bottom = Math.max(y + 1, Math.min(bitmap.height, Math.round((rect.y + rect.height) * dpr)));
   const w = right - x, h = bottom - y;
-  const scale = Math.min(2, 2400 / Math.max(w, h), Math.sqrt(MAX_CROP_PIXELS / Math.max(1, w * h)));
-  const canvas = new OffscreenCanvas(Math.max(1, Math.round(w * scale)), Math.max(1, Math.round(h * scale)));
+  const { width, height, scale } = ocrCropSize(w, h);
+  const canvas = new OffscreenCanvas(width, height);
   const ctx = canvas.getContext("2d", { willReadFrequently: true })!;
   ctx.drawImage(bitmap, x, y, w, h, 0, 0, canvas.width, canvas.height);
   return { image: ctx.getImageData(0, 0, canvas.width, canvas.height), scale };
@@ -298,8 +285,10 @@ function probabilityBoxes(data: Float32Array, dims: readonly number[], sx: numbe
       const angle=0.5*Math.atan2(2*covXY,covXX-covYY),ux=Math.cos(angle),uy=Math.sin(angle),vx=-uy,vy=ux;
       let minU=Infinity,maxU=-Infinity,minV=Infinity,maxV=-Infinity;
       for(let py=minY;py<=maxY;py++) for(let px=minX;px<=maxX;px++) if(data[py*w+px]>=0.3){const dx=px-cx,dy=py-cy,u=dx*ux+dy*uy,v=dx*vx+dy*vy;minU=Math.min(minU,u);maxU=Math.max(maxU,u);minV=Math.min(minV,v);maxV=Math.max(maxV,v);}
-      const pad=2,point=(u:number,v:number):Point=>({x:(cx+u*ux+v*vx)*sx,y:(cy+u*uy+v*vy)*sy});
-      const quad=[point(minU-pad,minV-pad),point(maxU+pad,minV-pad),point(maxU+pad,maxV+pad),point(minU-pad,maxV+pad)] as [Point,Point,Point,Point];
+      // DB's probability region is contracted inside glyph strokes. A fixed
+      // two detection pixels clips large glyphs and terminal punctuation.
+      const lineHeight=maxV-minV,padU=Math.max(2,lineHeight*.65),padV=Math.max(2,lineHeight*.25),point=(u:number,v:number):Point=>({x:(cx+u*ux+v*vx)*sx,y:(cy+u*uy+v*vy)*sy});
+      const quad=[point(minU-padU,minV-padV),point(maxU+padU,minV-padV),point(maxU+padU,maxV+padV),point(minU-padU,maxV+padV)] as [Point,Point,Point,Point];
       const qx=quad.map(p=>p.x),qy=quad.map(p=>p.y),left=Math.max(0,Math.min(...qx)),top=Math.max(0,Math.min(...qy)),right=Math.min(w*sx,Math.max(...qx)),bottom=Math.min(h*sy,Math.max(...qy));
       boxes.push({ x:left,y:top,width:Math.max(1,right-left),height:Math.max(1,bottom-top),confidence:sum/count,quad });
     }

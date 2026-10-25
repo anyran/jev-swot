@@ -1,3 +1,4 @@
+import { viewportQuestion } from "./viewport-snapshot";
 import { OverlayState } from "./overlay-state";
 import { fallbackOptionLabel, parseOptionLine } from "../shared/option-lines";
 import type { DirectAnswerResult, ExtractedQuestion, HintStyle, ProbabilityResult, RecognitionPreview, WorkerResponse } from "../shared/types";
@@ -189,6 +190,7 @@ export class ResultOverlay {
     if (response.code === "MODEL_TIMEOUT" || /后台请求中断|message.*(?:port|channel).*closed/i.test(response.message)) {
       return `<div class="error" role="alert">${escapeHtml(response.message)}</div><div class="actions"><button class="primary" data-action="retry-request">重试本次识别</button></div>`;
     }
+    if (response.code === "SNAPSHOT_RELEASED") return `<div class="error">${escapeHtml(response.message)}</div><div class="actions"><button class="primary" data-action="retry-request">重新截图并识别</button></div>${this.editor()}`;
     const consent = response.code === "VISION_CONSENT_REQUIRED" ? `<label class="remember-site"><input type="checkbox" data-remember-site>当前网站后续都允许</label><div class="actions"><button data-action="local-only">仅本地 OCR（不上传截图）</button><button class="primary" data-action="allow-vision">允许本次上传</button></div>` : "";
     const canRetryDirect = response.code === "JEV_KEY_MISSING" || response.code === "DIRECT_ANSWER_FAILED";
     const direct = canRetryDirect && this.question ? `<div class="actions"><button class="primary" data-action="direct-answer">普通模型直接答题</button></div><small>只发送已确认的题干和选项，不上传截图。</small>` : "";
@@ -200,11 +202,11 @@ export class ResultOverlay {
     const recognized = this.detailsLoaded && this.question?.stem ? `<div class="recognized-question"><b>题干</b><p>${escapeHtml(this.question.stem)}</p><b>候选项</b><ul class="recognized-options">${this.question.options.map((option) => `<li data-option-id="${escapeHtml(option.id)}"><strong>${escapeHtml(option.label)}</strong> ${escapeHtml(option.text)}</li>`).join("")}</ul></div>` : this.detailsUnavailableReason ? `<p class="warning" role="status">${escapeHtml(this.detailsUnavailableReason)}</p>` : `<small>点击详情后识别题干和候选项；当前先显示模型给出的可能答案。</small>`;
     const diagnostic = this.diagnostic ? `<small>${escapeHtml(this.diagnostic)}</small>` : "";
     const reviewWarning = result.consistency === "unverified" ? `<div class="warning">${escapeHtml(result.reviewWarning ?? "未完成复核，仅供参考。")}</div>` : "";
-    return `<div class="detail-view"><p><strong>可能答案：${escapeHtml(result.answerLabels.join("、"))}</strong> · ${escapeHtml(result.model)}</p>${reviewWarning}${recognized}${diagnostic}<p class="explanation-copy">${escapeHtml(result.explanation)}</p>${points}<small>不确定性：${escapeHtml(result.uncertainty)}</small>${this.warnings()}${this.detailsUnavailableReason ? "" : `<div class="actions"><button data-action="edit">校正题目</button></div>`}</div>`;
+    return `<div class="detail-view"><p><strong>可能答案：${escapeHtml(result.answerLabels.join("、"))}</strong> · ${escapeHtml(result.model)}</p>${reviewWarning}${recognized}${diagnostic}<p class="explanation-copy">${escapeHtml(result.explanation)}</p>${points}<small>不确定性：${escapeHtml(result.uncertainty)}</small>${this.warnings()}<div class="actions"><button data-action="edit">${this.detailsUnavailableReason ? "手工输入 / 校正题目" : "校正题目"}</button></div></div>`;
   }
   private warnings() { return this.question?.warnings.length ? `<div class="warning">${this.question.warnings.map(warningText).join("；")}</div>` : ""; }
   private editor() {
-    const q = this.question; if (!q) return "";
+    const q = this.question ??= viewportQuestion();
     return `<div class="editor">${this.previewHtml()}<label>题型<select id="type"><option value="unknown" ${q.questionType === "unknown" ? "selected" : ""}>请选择题型</option><option value="single" ${q.questionType === "single" ? "selected" : ""}>单选</option><option value="multiple" ${q.questionType === "multiple" ? "selected" : ""}>多选</option></select></label><label>题干<textarea id="stem">${escapeHtml(q.stem)}</textarea></label><label>选项（每行一个）<textarea id="options">${escapeHtml(q.options.map((x) => `${x.label}. ${x.text}`).join("\n"))}</textarea></label><label>补充上下文/图形描述（可选）<textarea id="context">${escapeHtml(q.context ?? "")}</textarea></label><button class="primary" data-action="retry">重新判断</button></div>`;
   }
   private previewHtml() {
@@ -242,7 +244,7 @@ export class ResultOverlay {
       const question = this.requestQuestion ?? this.question;
       if (!question) return;
       if (this.requestKind === "direct") this.direct(question);
-      else this.retry(question, this.visionConsent, this.captureAuthorized);
+      else this.retry(question, this.failure?.code === "SNAPSHOT_RELEASED" ? undefined : this.visionConsent, this.captureAuthorized);
     });
     this.root.querySelector('[data-action="local-only"]')?.addEventListener("click", () => { if (this.question) this.retry(this.question, "deny", this.captureAuthorized); });
     this.root.querySelector('[data-action="allow-vision"]')?.addEventListener("click", () => {

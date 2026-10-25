@@ -422,3 +422,17 @@ it("clips multiline highlights to the question's original internal scroll viewpo
   expect(markers).toHaveLength(1); expect(markers[0].style.top).toBe("280px"); expect(markers[0].style.height).toBe("20px");
   markers.forEach(node => node.remove()); overlay.dismiss();
 });
+
+
+it("allows manual entry when oversized automatic details are unavailable", () => {
+  const retry = vi.fn(), overlay = new ResultOverlay(retry, vi.fn(), vi.fn(), vi.fn());
+  overlay.show({ ok: true, directAnswer: { answerOptionIds: [], answerLabels: ["B"], explanation: "参考", knowledgePoints: [], uncertainty: "", model: "test" }, detailsUnavailableReason: "截图超过缓存容量" });
+  toggleDetails(overlay);
+  shadow(overlay).querySelector<HTMLElement>('[data-action="edit"]')!.click();
+  shadow(overlay).querySelector<HTMLTextAreaElement>("#stem")!.value = "手工输入的问题";
+  shadow(overlay).querySelector<HTMLTextAreaElement>("#options")!.value = "A. 甲\nB. 乙";
+  shadow(overlay).querySelector<HTMLSelectElement>("#type")!.value = "single";
+  shadow(overlay).querySelector<HTMLElement>('[data-action="retry"]')!.click();
+  expect(retry).toHaveBeenCalledWith(expect.objectContaining({ source: "user-edited", stem: "手工输入的问题", options: [{ id: "option_1", label: "A", text: "甲" }, { id: "option_2", label: "B", text: "乙" }], warnings: [] }));
+  overlay.dismiss();
+});

@@ -93,13 +93,14 @@ try {
       const question=index=>`<section class="question"><h2>Text question ${index}: which code is correct?</h2><label><input type="radio" name="q${index}">A. append</label><label><input type="radio" name="q${index}">B. insert</label><label><input type="radio" name="q${index}">C. extend</label><label><input type="radio" name="q${index}">D. None of the above</label></section>`;
       response.end(`<!doctype html><html><body style="margin:0">${question(1)}${question(2)}</body></html>`);return;
     }
-    if(route==="mixed"){
+    if(route==="mixed"||route==="mixed-css"){
       const question=index=>`<section class="question"><h2>Text question ${index}</h2>${["append","insert","extend","None of the above"].map((word,i)=>`<label><input type="radio" name="q${index}">${"ABCD"[i]}. ${word}</label>`).join("")}</section>`;
-      response.end(`<!doctype html><style>body{margin:0}section{padding:12px;width:760px;box-sizing:border-box;background:white}h2{margin:0;font:20px/24px sans-serif}label{display:block;line-height:24px}img{display:block}</style>${question(1)}${question(2)}${question(3)}<section class="question" id="mixed-image"><h2>Image question</h2>${picture}</section>${question(5)}<div style="height:800px"></div>`);return;
+      response.end(`<!doctype html><style>body{margin:0}section{padding:12px;width:760px;box-sizing:border-box;background:white}h2{margin:0;font:20px/24px sans-serif}label{display:block;line-height:24px}img{display:block}</style>${question(1)}${question(2)}${question(3)}<section class="question" id="mixed-image"><h2>Image question</h2>${route==="mixed-css"?'<label><input type="radio">A. append</label><label><input type="radio">B. insert</label><label><input type="radio">C. extend</label><label><input type="radio">D. None of the above<div style="width:600px;height:440px;background-image:url(/picture.png);background-size:600px 440px"></div></label>':picture}</section>${question(5)}<div style="height:800px"></div>`);return;
     }
-    if(["dom","dom-custom","incomplete"].includes(route)){
+    if(["dom","dom-custom","dom-decorated","incomplete"].includes(route)){
       const html=`<!doctype html><html><body style="margin:0"><section class="question"><h2>tp1 = (1, 2, 3). Add 4 to tp1?</h2><label><input type="radio" name="q">A. append</label><label><input type="radio" name="q">B. insert</label><label><input type="radio" name="q">C. extend</label><label><input type="radio" name="q">D. ${route!=="incomplete"?'None of the above':''}</label></section></body></html>`;
-      response.end(route==='dom-custom'?html.replace(/<input[^>]*>/g,''):html);return;
+      const decorated=html.replace('</section>','<div data-ad style="background-image:url(/picture.png);width:400px;height:140px"></div><iframe style="display:none;width:400px;height:200px"></iframe><iframe style="width:1px;height:1px"></iframe></section>').replace('</head>','</head>');
+      response.end(route==='dom-custom'?html.replace(/<input[^>]*>/g,''):route==='dom-decorated'?'<style>label{display:block;height:100px;background-image:url(/picture.png);background-size:16px 16px;background-repeat:no-repeat;padding-left:24px}</style>'+decorated:html);return;
     }
 
     const content=route==="background"?'<div style="width:600px;height:560px;background:url(/picture.png) no-repeat"></div>'
@@ -193,12 +194,18 @@ try {
   await until(async()=>(await text()).includes("答案 D"),"complete text without native controls");
   if(requests.length!==customBefore+1||(await text()).includes("允许本次上传"))throw new Error("Custom text options required screenshot recognition");
   console.log("Hybrid smoke: complete custom DOM options without native controls use ordinary text model, zero screenshots");
+  await quiz.goto(`http://127.0.0.1:${server.address().port}/dom-decorated`,{waitUntil:"networkidle0"});await quiz.bringToFront();
+  const decoratedBefore=requests.length;await trigger();
+  await until(async()=>(await text()).includes("答案 D"),"decorative backgrounds stay text-only");
+  if(requests.length!==decoratedBefore+1||Array.isArray(requests.at(-1).messages[1].content))throw new Error("Custom CSS radios, ads or hidden/tracking frames triggered screenshot recognition");
+  console.log("Decorative paint: custom radio backgrounds, ads, hidden/tracking frames use one text request and zero image uploads");
   await quiz.goto(`http://127.0.0.1:${server.address().port}/dom-many`,{waitUntil:"networkidle0"});await quiz.bringToFront();
   const manyBefore=requests.length;await trigger();
   await until(async()=>(await text()).includes("已处理 2 / 2 题"),"multiple text questions auto-start");
   if(requests.length!==manyBefore+2||(await text()).includes("开始整页分析"))throw new Error("Multiple text questions were flattened, captured, or required start confirmation");
   console.log("Hybrid smoke: multiple complete text questions analyzed separately, automatic start, zero screenshots");
-  await quiz.goto(`http://127.0.0.1:${server.address().port}/mixed`,{waitUntil:"networkidle0"});await quiz.bringToFront();
+  for (const mixedRoute of ["mixed","mixed-css"]) {
+  await quiz.goto(`http://127.0.0.1:${server.address().port}/${mixedRoute}`,{waitUntil:"networkidle0"});await quiz.bringToFront();
   await quiz.evaluate(()=>scrollTo(0,80));
   const mixedBefore=requests.length, mixedFetches=imageFetches;
   await trigger();
@@ -225,7 +232,8 @@ try {
   if(!mixedPixels.data.equals(referencePixels.data))throw new Error("Mixed question image differs from its native browser pixels");
   await quiz.evaluate(()=>{scrollTo(0,80);document.querySelector('[data-jev-swot-root="page-results"]').style.display="";});
   if(imageFetches!==mixedFetches)throw new Error("Mixed flow refetched an original image URL");
-  console.log("Mixed page: 3 text + 1 image + 1 offscreen text, four text requests, one consented image, exact cropped browser pixels, original position restored");
+  console.log(`Mixed page ${mixedRoute}: 3 text + 1 image + 1 offscreen text, four text requests, one consented image, exact cropped browser pixels, original position restored`);
+  }
   await quiz.goto(`http://127.0.0.1:${server.address().port}/incomplete`,{waitUntil:"networkidle0"});await quiz.bringToFront();
   const incompleteBefore=requests.length;
   const incompleteReference=await options.evaluate(()=>chrome.tabs.captureVisibleTab({format:"png"}));

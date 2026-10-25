@@ -156,3 +156,140 @@ it("submits five independent questions and captures only the image question with
   expect(analysisRequests()[3]).toMatchObject({ screenshotRect: { x: 0, y: 0, width: 1400, height: 6000 }, devicePixelRatio: 1, question: { coordinateSpace: "document", sourceRect: { x: 100, y: 1700, width: 700, height: 3000 }, sourceClipRect: { x: 100, y: 1700, width: 700, height: 600 } } });
   target.remove();
 });
+
+
+it("cancels a batch with Escape while its model request is pending, without starting the next row", async () => {
+  let resolveAnswer!: (value: WorkerResponse) => void;
+  vi.mocked(sendWorkerMessage).mockImplementation(async request => request.type === "GET_SETTINGS" ? { ok: true, settings: DEFAULT_SETTINGS } : request.type === "ANALYZE" ? await new Promise<WorkerResponse>(resolve => { resolveAnswer = resolve; }) : { ok: true });
+  await new Promise(resolve => listener({ type: "START_PAGE_SCAN", captureAuthorized: true }, {}, resolve));
+  await vi.waitFor(() => expect(analysisRequests()).toHaveLength(1));
+  const id = analysisRequests()[0].requestId;
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  expect(sendWorkerMessage).toHaveBeenCalledWith({ type: "CANCEL", requestId: id });
+  resolveAnswer({ ok: true, directAnswer: answer });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  expect(analysisRequests()).toHaveLength(1); expect(panel().textContent).toContain("已取消");
+  expect(panel().textContent).not.toContain("正在分析 ·"); expect(panel().querySelector('[data-action="cancel"]')).toBeNull();
+});
+it("requires a fresh consent decision after a screenshot is released", async () => {
+  const image = { ...question, stem: "", options: [], warnings: ["INCOMPLETE_OPTIONS"] } as ExtractedQuestion;
+  vi.mocked(scanPageQuestions).mockResolvedValue([image, question]);
+  let captures = 0;
+  vi.mocked(sendWorkerMessage).mockImplementation(async request => {
+    if (request.type === "GET_SETTINGS") return { ok: true, settings: DEFAULT_SETTINGS };
+    if (request.type === "CAPTURE_VISIBLE_TAB") return { ok: true, imageDataUrl: `data:image/png;base64,capture-${++captures}` };
+    if (request.type === "ANALYZE") return failure("VISION_CONSENT_REQUIRED");
+    return { ok: true };
+  });
+  const { SnapshotCache } = await import("./snapshot-cache");
+  const get = vi.spyOn(SnapshotCache.prototype, "get");
+  await startBatch(); (get.mock.contexts[0] as InstanceType<typeof SnapshotCache>).clear();
+  panel().querySelector<HTMLElement>('[data-retry="0"][data-consent="allow"]')!.click();
+  await vi.waitFor(() => expect(panel().textContent).toContain("已过期或因缓存容量限制"));
+  expect(analysisRequests()).toHaveLength(2); expect(captures).toBe(1);
+  panel().querySelector<HTMLElement>('[data-retry="0"][data-consent="retry"]')!.click();
+  await vi.waitFor(() => expect(analysisRequests()).toHaveLength(3));
+  expect(captures).toBe(2); expect(analysisRequests()[2]).toMatchObject({ screenshot: "data:image/png;base64,capture-2" });
+  expect(analysisRequests()[2].visionConsent).toBeUndefined(); expect(analysisRequests()[2].rememberVisionConsent).toBeUndefined();
+});
+it("stores image previews in the bounded cache instead of retaining them in every batch result", async () => {
+  const preview = { imageDataUrl: "data:image/png;base64,preview", width: 200, height: 100, boxes: [] };
+  vi.mocked(sendWorkerMessage).mockImplementation(async request => request.type === "GET_SETTINGS" ? { ok: true, settings: DEFAULT_SETTINGS } : { ok: true, question, directAnswer: answer, preview });
+  const { PageResultsOverlay } = await import("./page-results");
+  const setResult = vi.spyOn(PageResultsOverlay.prototype, "setResult");
+  await startBatch();
+  expect(setResult.mock.calls.every(([, response]) => response.preview === undefined)).toBe(true);
+  panel().querySelector<HTMLElement>('[data-review="0"]')!.click();
+  const details = roots.find(root => (root.host as HTMLElement).dataset.jevSwotRoot === "true")!;
+  details.querySelector<HTMLElement>('[data-action="toggle-details"]')!.click();
+  details.querySelector<HTMLElement>('[data-action="edit"]')!.click();
+  expect(details.querySelector(".preview-image img")?.getAttribute("src")).toBe(preview.imageDataUrl);
+});
+
+
+it("serializes retries and ignores duplicate clicks without retaining queued image payloads", async () => {
+  await startBatch();
+  let resolveAnswer!: (value: WorkerResponse) => void;
+  vi.mocked(sendWorkerMessage).mockImplementation(async request => request.type === "ANALYZE" ? await new Promise<WorkerResponse>(resolve => { resolveAnswer = resolve; }) : { ok: true });
+  const retryFirst = panel().querySelector<HTMLElement>('[data-retry="0"]')!;
+  retryFirst.click(); retryFirst.click();
+  await vi.waitFor(() => expect(analysisRequests()).toHaveLength(3));
+  panel().querySelector<HTMLElement>('[data-retry="1"]')!.click();
+  await new Promise(resolve => setTimeout(resolve, 0)); expect(analysisRequests()).toHaveLength(3);
+  resolveAnswer({ ok: true, directAnswer: answer });
+  await vi.waitFor(() => expect(analysisRequests()).toHaveLength(4));
+  resolveAnswer({ ok: true, directAnswer: answer });
+});
+
+it("does not repopulate the cache when a viewport screenshot completes after cancellation", async () => {
+  let resolveCapture!: (value: WorkerResponse) => void;
+  vi.mocked(sendWorkerMessage).mockImplementation(async request => request.type === "GET_SETTINGS" ? { ok: true, settings: DEFAULT_SETTINGS }
+    : request.type === "CAPTURE_VISIBLE_TAB" ? await new Promise<WorkerResponse>(resolve => { resolveCapture = resolve; }) : { ok: true });
+  Object.defineProperty(document, "elementFromPoint", { configurable: true, value: () => document.body });
+  try {
+    const { SnapshotCache } = await import("./snapshot-cache"), put = vi.spyOn(SnapshotCache.prototype, "put");
+    await new Promise(resolve => listener({type:"START_SELECTION",captureAuthorized:true}, {}, resolve));
+    const surface = document.querySelector('[data-jev-swot-root="selection-surface"]')!;
+    surface.dispatchEvent(new MouseEvent("pointerdown",{button:0,clientX:10,clientY:10,bubbles:true}));
+    document.dispatchEvent(new MouseEvent("pointerup",{button:0,clientX:210,clientY:210,bubbles:true}));
+    await vi.waitFor(() => expect(resolveCapture).toBeTypeOf("function"));
+    const overlay = roots.find(root => (root.host as HTMLElement).dataset.jevSwotRoot === "true")!;
+    overlay.querySelector<HTMLElement>('[data-action="cancel"]')!.click();
+    resolveCapture({ok:true,imageDataUrl:"data:image/png;base64,late"});
+    await new Promise(resolve=>setTimeout(resolve,0));
+    expect(put).not.toHaveBeenCalled(); expect(analysisRequests()).toHaveLength(0);
+  } finally { delete (document as Partial<Document>).elementFromPoint; }
+});
+
+it("does not send a skipped retry after it acquires a queued slot", async () => {
+  await startBatch();
+  let resolveAnswer!: (value: WorkerResponse) => void;
+  vi.mocked(sendWorkerMessage).mockImplementation(async request => request.type === "ANALYZE" ? await new Promise<WorkerResponse>(resolve=>{resolveAnswer=resolve;}) : {ok:true});
+  panel().querySelector<HTMLElement>('[data-retry="0"]')!.click();
+  await vi.waitFor(()=>expect(analysisRequests()).toHaveLength(3));
+  const skip = panel().querySelector<HTMLElement>('[data-skip="1"]')!;
+  panel().querySelector<HTMLElement>('[data-retry="1"]')!.click();
+  skip.click();
+  resolveAnswer({ok:true,directAnswer:answer});
+  await new Promise(resolve=>setTimeout(resolve,0));
+  expect(analysisRequests()).toHaveLength(3); expect(panel().querySelectorAll("article")[1].textContent).toContain("已跳过");
+});
+
+
+it("clears old upload consent when explicitly retrying a released single-question image", async () => {
+  const incomplete = { ...question, stem: "", options: [], warnings: ["INCOMPLETE_OPTIONS"] } as ExtractedQuestion;
+  let captures = 0;
+  vi.mocked(sendWorkerMessage).mockImplementation(async request => {
+    if (request.type === "GET_SETTINGS") return { ok:true, settings:DEFAULT_SETTINGS };
+    if (request.type === "CAPTURE_VISIBLE_TAB") return { ok:true, imageDataUrl:`data:image/png;base64,single-${++captures}` };
+    if (request.type === "ANALYZE") return { ...failure("VISION_CONSENT_REQUIRED"), question:{...incomplete} };
+    return {ok:true};
+  });
+  Object.defineProperty(document,"elementFromPoint",{configurable:true,value:()=>document.body});
+  try {
+    const {SnapshotCache} = await import("./snapshot-cache"), get = vi.spyOn(SnapshotCache.prototype,"get");
+    await new Promise(resolve=>listener({type:"START_SELECTION",captureAuthorized:true},{},resolve));
+    const surface=document.querySelector('[data-jev-swot-root="selection-surface"]')!;
+    surface.dispatchEvent(new MouseEvent("pointerdown",{button:0,clientX:10,clientY:10,bubbles:true}));
+    document.dispatchEvent(new MouseEvent("pointerup",{button:0,clientX:210,clientY:210,bubbles:true}));
+    const overlay=roots.find(root=>(root.host as HTMLElement).dataset.jevSwotRoot==="true")!;
+    await vi.waitFor(()=>expect(analysisRequests()).toHaveLength(1));
+    overlay.querySelector<HTMLElement>('[data-action="toggle-details"]')!.click();
+    (get.mock.contexts[0] as InstanceType<typeof SnapshotCache>).clear();
+    const original = analysisRequests()[0].question, root = document.createElement("section");
+    vi.mocked(questionCaptureElement).mockImplementation(q=>q===original?root:undefined);
+    const captureModule = await import("./scroll-capture");
+    const capture = vi.spyOn(captureModule,"captureScrollingPage").mockImplementation(async()=>({imageDataUrl:`data:image/png;base64,single-${++captures}`,rect:{x:0,y:0,width:200,height:200},pageRect:{x:400,y:1000,width:200,height:200},devicePixelRatio:1}));
+    overlay.querySelector<HTMLElement>('[data-action="allow-vision"]')!.click();
+    await vi.waitFor(()=>expect(overlay.querySelector('[data-action="toggle-details"]')).not.toBeNull());
+    overlay.querySelector<HTMLElement>('[data-action="toggle-details"]')!.click();
+    expect(overlay.textContent).toContain("原截图已过期");
+    expect(captures).toBe(1); expect(analysisRequests()).toHaveLength(1);
+    overlay.querySelector<HTMLElement>('[data-action="retry-request"]')!.click();
+    await vi.waitFor(()=>expect(analysisRequests()).toHaveLength(2));
+    expect(captures).toBe(2); expect(analysisRequests()[1].visionConsent).toBeUndefined();
+    expect(analysisRequests()[1].screenshot).toBe("data:image/png;base64,single-2");
+    expect(capture.mock.calls[0][3]).toBe(root); expect(analysisRequests()[1].screenshotRect).toEqual({x:0,y:0,width:200,height:200});
+    expect(analysisRequests()[1].question.sourceRect).toEqual({x:400,y:1000,width:200,height:200});
+  } finally { delete (document as Partial<Document>).elementFromPoint; }
+});
