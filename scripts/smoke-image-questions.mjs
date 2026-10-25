@@ -221,6 +221,9 @@ try {
     const r=target.getBoundingClientRect();
     return {x:r.x,y:r.y,width:r.width,height:r.height,viewportWidth:innerWidth};
   });
+  // Wait for the overlay removal and scroll to be painted before taking the
+  // independent native reference (the production capture also waits for paint).
+  await quiz.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
   const mixedReference=await options.evaluate(()=>chrome.tabs.captureVisibleTab({format:"png"}));
   const referenceBytes=Buffer.from(mixedReference.split(',')[1],"base64");
   // Native capture can differ from CDP's emulated devicePixelRatio. Derive
@@ -229,7 +232,11 @@ try {
   const nativeRect={left:Math.round(referenceRect.x*referenceScale),top:Math.round(referenceRect.y*referenceScale),width:Math.round(referenceRect.width*referenceScale),height:Math.round(referenceRect.height*referenceScale)};
   const referencePixels=await normalized(await sharp(referenceBytes).extract(nativeRect).png().toBuffer());
   const mixedPixels=await normalized(Buffer.from(mixedImage.split(',')[1],"base64"));
-  if(!mixedPixels.data.equals(referencePixels.data))throw new Error("Mixed question image differs from its native browser pixels");
+  if(!mixedPixels.data.equals(referencePixels.data)) {
+    await writeFile('/tmp/jev-mixed-actual.png',Buffer.from(mixedImage.split(',')[1],"base64"));
+    await writeFile('/tmp/jev-mixed-reference.png',await sharp(referenceBytes).extract(nativeRect).png().toBuffer());
+    throw new Error(`Mixed question image differs from its native browser pixels: ${mixedRoute}; diagnostics /tmp/jev-mixed-{actual,reference}.png`);
+  }
   await quiz.evaluate(()=>{scrollTo(0,80);document.querySelector('[data-jev-swot-root="page-results"]').style.display="";});
   if(imageFetches!==mixedFetches)throw new Error("Mixed flow refetched an original image URL");
   console.log(`Mixed page ${mixedRoute}: 3 text + 1 image + 1 offscreen text, four text requests, one consented image, exact cropped browser pixels, original position restored`);
