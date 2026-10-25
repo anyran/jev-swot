@@ -100,3 +100,13 @@ it("does not offer inactive retries or upload approval after batch cancellation"
   expect(root(panel).textContent).toContain("重新触发整页识别");
   panel.dismiss();
 });
+
+it.each([[["A", "B", "D"], "ABD"], [["1", "13"], "1、13"], [["A", "27"], "A、27"]] as const)("formats batch answers without merging numeric labels: %j", (labels, displayed) => {
+  const panel = new PageResultsOverlay([question], vi.fn(), vi.fn(), vi.fn(), vi.fn(), vi.fn());
+  panel.start();
+  panel.setResult(0, {ok:true, directAnswer: {answerOptionIds:[],answerLabels:[...labels],explanation:"",knowledgePoints:[],uncertainty:"",model:"test"}});
+  expect(root(panel).querySelector(".answer")?.textContent).toContain(displayed);
+  panel.setResult(0, {ok:true, probability: {mode:"independent-selection",model:"test",options:labels.map((label,i)=>({id:String(i),label,probability:0.9-i*0.01}))}});
+  expect(root(panel).querySelector(".answer")?.textContent).toContain(displayed);
+  panel.dismiss();
+});

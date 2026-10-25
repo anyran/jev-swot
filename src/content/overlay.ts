@@ -1,10 +1,10 @@
 import { viewportQuestion } from "./viewport-snapshot";
 import { OverlayState } from "./overlay-state";
-import { fallbackOptionLabel, parseOptionLine } from "../shared/option-lines";
+import { fallbackOptionLabel, formatAnswerLabels, parseOptionLine } from "../shared/option-lines";
 import type { DirectAnswerResult, ExtractedQuestion, HintStyle, ProbabilityResult, RecognitionPreview, WorkerResponse } from "../shared/types";
 
 export interface AnswerSummary { label: string; uncertain: boolean; detail: string }
-export function summarizeAnswer(probability: ProbabilityResult): AnswerSummary {
+export function summarizeAnswer(probability: ProbabilityResult, accessible = false): AnswerSummary {
   const sorted = [...probability.options].sort((a, b) => b.probability - a.probability);
   if (probability.mode === "single-distribution") {
     const top = sorted[0];
@@ -13,7 +13,7 @@ export function summarizeAnswer(probability: ProbabilityResult): AnswerSummary {
   const selected = sorted.filter((option) => option.probability >= 0.5);
   const visible = selected.length ? selected : sorted.slice(0, 2);
   const borderline = sorted.some((option) => Math.abs(option.probability - 0.5) <= 0.09);
-  return { label: visible.length ? visible.map((option) => option.label).join("") : "待确认", uncertain: selected.length === 0 || borderline, detail: selected.length ? "选择倾向" : "暂无过半概率" };
+  return { label: visible.length ? formatAnswerLabels(visible.map((option) => option.label), accessible) : "待确认", uncertain: selected.length === 0 || borderline, detail: selected.length ? "选择倾向" : "暂无过半概率" };
 }
 
 type RgbaColor = { r: number; g: number; b: number; a: number };
@@ -160,16 +160,18 @@ export class ResultOverlay {
   private compact() {
     if (this.failure) return `<div class="answer-compact" aria-label="未能得出答案，查看详情"><strong>&lt;X&gt;</strong></div>`;
     if (this.directResult) {
-      const answer = escapeHtml(this.directResult.answerLabels.join(""));
+      const answer = escapeHtml(formatAnswerLabels(this.directResult.answerLabels));
+      const spokenAnswer = escapeHtml(formatAnswerLabels(this.directResult.answerLabels, true));
       if (this.directResult.consistency === "unverified") {
-        return `<div class="answer-compact" data-uncertain="true" aria-label="参考答案 ${answer}，未完成复核" title="${escapeHtml(this.directResult.reviewWarning ?? "未完成复核，仅供参考")} "><strong>${answer}</strong> <small>未复核</small></div>`;
+        return `<div class="answer-compact" data-uncertain="true" aria-label="参考答案 ${spokenAnswer}，未完成复核" title="${escapeHtml(this.directResult.reviewWarning ?? "未完成复核，仅供参考")} "><strong>${answer}</strong> <small>未复核</small></div>`;
       }
-      return `<div class="answer-compact" aria-label="答案 ${answer}"><strong>${answer}</strong></div>`;
+      return `<div class="answer-compact" aria-label="答案 ${spokenAnswer}"><strong>${answer}</strong></div>`;
     }
     const probability = this.probability; if (!probability) return "";
     const summary = summarizeAnswer(probability);
     const answer = escapeHtml(summary.label);
-    const accessibleLabel = summary.uncertain ? `不确定，倾向 ${answer}` : `答案 ${answer}`;
+    const spokenAnswer = escapeHtml(summarizeAnswer(probability, true).label);
+    const accessibleLabel = summary.uncertain ? `不确定，倾向 ${spokenAnswer}` : `答案 ${spokenAnswer}`;
     const uncertainty = summary.uncertain ? ` data-uncertain="true" title="不确定，仅供参考"` : "";
     return `<div class="answer-compact" aria-label="${accessibleLabel}"${uncertainty}><strong>${answer}</strong></div>`;
   }
@@ -202,7 +204,7 @@ export class ResultOverlay {
     const recognized = this.detailsLoaded && this.question?.stem ? `<div class="recognized-question"><b>题干</b><p>${escapeHtml(this.question.stem)}</p><b>候选项</b><ul class="recognized-options">${this.question.options.map((option) => `<li data-option-id="${escapeHtml(option.id)}"><strong>${escapeHtml(option.label)}</strong> ${escapeHtml(option.text)}</li>`).join("")}</ul></div>` : this.detailsUnavailableReason ? `<p class="warning" role="status">${escapeHtml(this.detailsUnavailableReason)}</p>` : `<small>点击详情后识别题干和候选项；当前先显示模型给出的可能答案。</small>`;
     const diagnostic = this.diagnostic ? `<small>${escapeHtml(this.diagnostic)}</small>` : "";
     const reviewWarning = result.consistency === "unverified" ? `<div class="warning">${escapeHtml(result.reviewWarning ?? "未完成复核，仅供参考。")}</div>` : "";
-    return `<div class="detail-view"><p><strong>可能答案：${escapeHtml(result.answerLabels.join(""))}</strong> · ${escapeHtml(result.model)}</p>${reviewWarning}${recognized}${diagnostic}<p class="explanation-copy">${escapeHtml(result.explanation)}</p>${points}<small>不确定性：${escapeHtml(result.uncertainty)}</small>${this.warnings()}<div class="actions"><button data-action="edit">${this.detailsUnavailableReason ? "手工输入 / 校正题目" : "校正题目"}</button></div></div>`;
+    return `<div class="detail-view"><p><strong>可能答案：${escapeHtml(formatAnswerLabels(result.answerLabels))}</strong> · ${escapeHtml(result.model)}</p>${reviewWarning}${recognized}${diagnostic}<p class="explanation-copy">${escapeHtml(result.explanation)}</p>${points}<small>不确定性：${escapeHtml(result.uncertainty)}</small>${this.warnings()}<div class="actions"><button data-action="edit">${this.detailsUnavailableReason ? "手工输入 / 校正题目" : "校正题目"}</button></div></div>`;
   }
   private warnings() { return this.question?.warnings.length ? `<div class="warning">${this.question.warnings.map(warningText).join("；")}</div>` : ""; }
   private editor() {

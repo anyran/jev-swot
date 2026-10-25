@@ -448,3 +448,27 @@ it("keeps an absent question absent while editing and submits an explicit new qu
   expect(retry).toHaveBeenCalledWith(expect.objectContaining({ source: "user-edited", stem: "选择偶数", options: expect.arrayContaining([expect.objectContaining({label:"B",text:"4"})]) }));
   overlay.dismiss();
 });
+
+it.each([
+  [["A", "B", "D"], "ABD"],
+  [["1", "4"], "1、4"],
+  [["1", "13"], "1、13"],
+  [["27", "28", "29"], "27、28、29"],
+  [["A", "27"], "A、27"]
+] as const)("keeps answer boundaries and spoken pauses for %j", (labels, displayed) => {
+  const probability: ProbabilityResult = { mode: "independent-selection", model: "test", options: labels.map((label, i) => ({ id: String(i), label, probability: 0.9 - i * 0.01 })) };
+  expect(summarizeAnswer(probability).label).toBe(displayed);
+  for (const mode of ["probability", "direct", "unverified"] as const) {
+    const overlay = new ResultOverlay(vi.fn(), vi.fn(), vi.fn(), vi.fn());
+    overlay.show(mode === "probability" ? {ok:true, question, probability} : {ok:true, directAnswer: {
+      answerOptionIds: [], answerLabels: [...labels], explanation: "解析", knowledgePoints: [], uncertainty: "低", model: "test",
+      ...(mode === "unverified" ? {consistency:"unverified" as const} : {})
+    }});
+    const compact = shadow(overlay).querySelector(".answer-compact")!;
+    expect(compact.querySelector("strong")?.textContent).toBe(displayed);
+    expect(compact.getAttribute("aria-label")).toContain(labels.join("、"));
+    toggleDetails(overlay);
+    if (mode !== "probability") expect(shadow(overlay).textContent).toContain(displayed);
+    overlay.dismiss();
+  }
+});

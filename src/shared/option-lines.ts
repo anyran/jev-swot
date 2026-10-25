@@ -17,3 +17,9 @@ export function parseOptionLine(line: string, index: number): { label: string; t
   if (markedMatch) return { label: markedMatch[1]?.toUpperCase() || markedMatch[2] || markedMatch[3] || fallbackOptionLabel(index), text: markedMatch[4] };
   return undefined;
 }
+
+/** Keep single-letter answers compact; numeric/multi-character labels need boundaries.
+ * Screen readers always receive separators so each option is read individually. */
+export function formatAnswerLabels(labels: readonly string[], accessible = false): string {
+  return labels.join(!accessible && labels.every(label => /^[A-Za-z]$/.test(label)) ? "" : "、");
+}
