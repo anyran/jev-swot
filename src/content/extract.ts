@@ -202,11 +202,12 @@ export function findQuestionContainer(start: Element): Element {
     // Prefer the nearest self-contained question group.  A page with several
     // questions should not win merely because its aggregate option count is
     // larger than the group under the pointer.
-    if (depth > 0 && text.length >= 10 && oversize === 0 && (controls >= 2 || lists >= 2 || semanticOptions >= 2)) return current;
-    if (depth > 0 && images > 0 && oversize === 0 && (controls >= 2 || lists >= 2 || semanticOptions >= 2)) {
+    if (depth > 0 && oversize === 0 && (controls >= 2 || lists >= 2 || semanticOptions >= 2)) {
       const optionRoots = queryComposedAll(current, OPTION_NODES);
-      // Do not stop at an image-only options list; include its image stem too.
-      if (visibleTextExcept(current, optionRoots).trim() || visualsWithin(current).some((image) => !optionRoots.some((option) => composedContains(option, image)))) return current;
+      // Labels and an options-list caption are not a question stem. Keep
+      // climbing until the prompt (text, accessible label or image) is included.
+      if (visibleTextExcept(current, optionRoots).trim() || questionCaption(current) ||
+          visualsWithin(current).some(image => !optionRoots.some(option => composedContains(option, image)))) return current;
     }
     const score = Math.min(text.length, 1000) / 100 + Math.min(controls, 8) * 8 + Math.min(lists, 8) * 2 + Math.min(images, 4) * 2 - depth - oversize;
     if (text.length >= 10 && score > bestScore) { best = current; bestScore = score; }
@@ -246,7 +247,10 @@ function isPageQuestionCandidate(element: Element, question: ExtractedQuestion):
   const name = `${element.id} ${element.className}`;
   if (/(?:option|choice)/i.test(name) && !question.stem.trim()) return false;
   if (/(?:answer|stem|title)/i.test(name) && question.options.length < 2) return false;
-  if (question.options.length >= 2 && (question.stem.trim() || visualsWithin(element).length)) return true;
+  if (question.options.length >= 2) {
+    const optionRoots = queryComposedAll(element, OPTION_NODES);
+    return !!question.stem.trim() || visualsWithin(element).some(image => !optionRoots.some(option => composedContains(option, image)));
+  }
   const explicit = element.matches("[data-question],[data-question-id],[data-testid*='question' i],[class*='question' i],[id*='question' i],[class*='problem' i],[id*='problem' i],[role='radiogroup'],fieldset");
   if (!hasSubstantialVisual(element)) {
     const rect = boundsOf(element);
@@ -368,21 +372,40 @@ function normalizeFingerprint(value: string): string {
   return value.normalize("NFKC").replace(/[\s\p{P}\p{S}]+/gu, "").toLocaleLowerCase();
 }
 
+function questionCaption(element: Element): string {
+  const caption = cleanText(element.getAttribute("aria-label") || element.getAttribute("title") || "");
+  return /^(?:(?:候选|答案)?选项(?:列表|区域)?|(?:answer\s+)?(?:options?|choices?))$/i.test(caption) ? "" : caption;
+}
+
+function controlOptionElement(input: HTMLInputElement, root: Element): Element | null {
+  let option = input.closest("label") ?? (input.id ? queryComposedAll(root, `label[for='${CSS.escape(input.id)}']`).find(label => label.ownerDocument === input.ownerDocument) : undefined) ?? composedParent(input);
+  // A label often contains only the radio and "选项 A"; the actual text or
+  // image is its sibling. Include the enclosing single-control option, stopping
+  // before a shared options list or the question itself.
+  for (let parent = option && composedParent(option); parent && parent !== root && composedContains(root, parent); parent = composedParent(parent)) {
+    const controls = queryComposedAll(parent, "input[type=radio],input[type=checkbox]");
+    if (controls.length !== 1 || controls[0] !== input) break;
+    option = parent;
+  }
+  return option;
+}
+
 export function extractFromElement(element: Element, clip?: { x: number; y: number; width: number; height: number }): ExtractedQuestion {
   const controls = queryComposedAll<HTMLInputElement>(element, "input[type=radio],input[type=checkbox]").filter((input) => visible(input) && intersects(input, clip));
   const optionElements = controls.length
-    ? controls.map((input) => input.closest("label") ?? (input.id ? queryComposedAll(element, `label[for='${CSS.escape(input.id)}']`).find((label) => label.ownerDocument === input.ownerDocument) : null) ?? composedParent(input)).filter(Boolean) as Element[]
+    ? controls.map(input => controlOptionElement(input, element)).filter(Boolean) as Element[]
     : queryComposedAll(element, OPTION_NODES).filter((node) => isOptionNode(node) && intersects(node, clip));
   const unique = [...new Set(optionElements)];
   const dedup = unique.filter((node) => !unique.some((parent) => parent !== node && composedContains(parent, node)));
   const options: QuestionOption[] = dedup.map((node, index) => {
     const raw = cleanText(visibleText(node, clip) || node.getAttribute("aria-label") || node.getAttribute("title") || queryComposedAll(node, "input, [role=radio], [role=checkbox], [role=option]")[0]?.getAttribute("aria-label") || "");
-    const parsed = parseOptionLine(raw, index);
-    const labelOnly = OPTION_LABEL_ONLY.exec(raw);
+    const normalized = raw.replace(/^(?:选项|option)\s*([A-Za-z]|[1-9]\d{0,2}|[①②③④⑤⑥⑦⑧⑨])(?=[\s.．、)）:]|$)/iu, "$1");
+    const parsed = parseOptionLine(normalized, index);
+    const labelOnly = OPTION_LABEL_ONLY.exec(normalized);
     return { id: `option_${index + 1}`, label: parsed?.label ?? labelOnly?.[1].toUpperCase() ?? fallbackOptionLabel(index), text: labelOnly ? "" : parsed?.text || raw, sourceRect: rectOf(node) };
   }).filter((option, index) => option.text || visualsWithin(dedup[index], clip).length || (!isExcluded(dedup[index]) && OPTION_LABEL_ONLY.test(visibleText(dedup[index], clip))));
   const allText = visibleText(element, clip);
-  let stem = visibleTextExcept(element, dedup, clip) || (dedup.length ? cleanText(element.getAttribute("aria-label") || element.getAttribute("title") || "") : allText);
+  let stem = visibleTextExcept(element, dedup, clip) || (dedup.length ? questionCaption(element) : allText);
   if (stem === allText) for (const option of options) {
     const position = stem.indexOf(option.text);
     if (position > 0) { stem = stem.slice(0, position); break; }

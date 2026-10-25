@@ -290,3 +290,26 @@ it("retains a real CSS code image inside an option label", () => {
   Object.defineProperty(label, "getBoundingClientRect", { value: () => ({ x: 30, y: 30, width: 500, height: 100, right: 530, bottom: 130 }) });
   expect(extractFromElement(root).warnings).toContain("VISION_MODEL_REQUIRED");
 });
+
+it.each(['li', 'div'])("includes sibling code images in a %s option and keeps the enclosing stem", async tag => {
+  document.body.innerHTML = `<section class="question"><p>以下哪段长代码能按顺序打印数字？</p><ol aria-label="候选选项">${['A','B','C','D'].map(label=>`<${tag} class="option"><label><input type="radio">选项 ${label}</label><img alt="代码选项 ${label}"></${tag}>`).join('')}</ol></section>`;
+  const [found] = await extractPageQuestions();
+  expect(found.element).toBe(document.querySelector('section'));
+  expect(found.question.stem).toBe('以下哪段长代码能按顺序打印数字？');
+  expect(found.question.options.map(o=>[o.label,o.text])).toEqual([['A',''],['B',''],['C',''],['D','']]);
+  expect(found.question.warnings).toContain('VISION_MODEL_REQUIRED');
+});
+it("reads text siblings of control labels instead of treating the labels as answers", async () => {
+  document.body.innerHTML = `<section class="question"><h2>选择正确的答案</h2><ol aria-label="候选选项"><li><label><input type="radio">选项 A</label><p>甲</p></li><li><label><input type="radio">选项 B</label><p>乙</p></li></ol></section>`;
+  const [found] = await extractPageQuestions();
+  expect(found.element).toBe(document.querySelector('section'));
+  expect(found.question.stem).toBe('选择正确的答案');
+  expect(found.question.options.map(o=>o.text)).toEqual(['甲','乙']);
+  expect(found.question.warnings).toEqual([]);
+});
+it("retains an actual accessible question label on a radiogroup", async () => {
+  document.body.innerHTML='<div role="radiogroup" aria-label="哪个数字是偶数？"><label><input type="radio">A. 3</label><label><input type="radio">B. 4</label></div>';
+  const [found]=await extractPageQuestions();
+  expect(found.question.stem).toBe('哪个数字是偶数？');
+  expect(found.question.warnings).toEqual([]);
+});

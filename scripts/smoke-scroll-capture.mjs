@@ -24,13 +24,23 @@ const manifestPath=join(extension,"manifest.json"),manifest=JSON.parse(await rea
 // browser commands grant activeTab; the production manifest stays unchanged.
 manifest.host_permissions=[...new Set([...manifest.host_permissions,...manifest.optional_host_permissions,"<all_urls>"])];
 await writeFile(manifestPath,JSON.stringify(manifest));
+// Invoke the actual registered page-capture command in this disposable copy;
+// headless Chrome cannot synthesize an operating-system shortcut/activeTab grant.
+const backgroundPath=join(extension,'assets/background.js');
+const background=await readFile(backgroundPath,'utf8'),commandAnchor='chrome.commands.onCommand.addListener(';
+if(!background.includes(commandAnchor))throw new Error('Missing registered command handler');
+await writeFile(backgroundPath,background.replace(commandAnchor,commandAnchor+'globalThis.__capturePageCommand='));
+
 let browser,server;
 try {
   const picture=async(width,height)=>sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><rect width="${width}" height="${height}" fill="white"/><rect width="${width}" height="22" fill="#00ff00"/><rect y="${height-22}" width="${width}" height="22" fill="#ff0000"/><g font-family="monospace" font-size="32"><text x="20" y="100">Which code is correct?</text><text x="20" y="500">A. append</text><text x="20" y="1000">B. insert</text><text x="20" y="1500">C. extend</text><text x="20" y="${height-100}">D. None of the above</text></g><rect y="${Math.floor(height/2)}" width="${width}" height="22" fill="#0000ff"/></svg>`)).png().toBuffer();
   const pictures={document:await picture(900,2600),panel:await picture(800,2400)};
   const codePictures=await Promise.all(['A','B','C','D'].map(label=>sharp(Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="2400" height="2600"><rect width="2400" height="2600" fill="#f6f6f6"/><g font-size="38" font-family="monospace" fill="#111"><text x="40" y="70">${label}. public class SequencePrint {</text>${Array.from({length:36},(_,i)=>`<text x="80" y="${150+i*64}">${i%3===0?'synchronized (lock) {':i%3===1?'    while (turn != threadId) lock.wait();':'    System.out.println(num++);'}</text>`).join('')}<text x="40" y="2520">} // END OF OPTION ${label}</text></g><rect y="2580" width="2400" height="20" fill="${{A:'#ff0000',B:'#00aa00',C:'#0000ff',D:'#ff00ff'}[label]}"/></svg>`)).png().toBuffer()));
+  const debugExam = await readFile(new URL("../debug-exam.html",import.meta.url),"utf8");
   let imageFetches=0;
   server=createServer((request,response)=>{
+    if(request.url==='/debug-exam'){response.setHeader('content-type','text/html; charset=utf-8');response.end(debugExam);return;}
+
     if(request.url.startsWith('/code-')){
       imageFetches++;const index=Number(request.url.match(/code-(\d)/)[1]);response.setHeader('content-type','image/png');response.end(codePictures[index]);return;
     }
@@ -161,6 +171,47 @@ try {
   await click('查看详情');await until(async()=>requests.length===longBefore+2&&(await text()).includes('完整题目包含最后一个选项'),'long code details reuse');
   if(JSON.stringify(nativeImages)!==JSON.stringify(requests.at(-1).messages[1].content.filter(part=>part.type==='image_url'))||imageFetches!==longFetches)throw new Error('Long code details recaptured or fetched source images');
   console.log(`Scroll smoke: 3420px-wide exam panel, four code-image options, ${size.width}x${size.height} virtual capture, ${nativeImages.length} native tiles, all option pixels and final lines preserved, review/details reused, original position restored`);
+  // Use the checked-in exam UI, not a simplified image-only panel. Its labels
+  // contain only "选项 A" and their sibling images carry the actual long code.
+  await quiz.setViewport({width:1366,height:768,deviceScaleFactor:1});
+  await quiz.goto(`http://127.0.0.1:${server.address().port}/debug-exam`,{waitUntil:'networkidle0'});await quiz.bringToFront();
+  await quiz.waitForFunction(()=>[...document.images].every(image=>image.complete));
+  const lastSample=await quiz.evaluate(()=>{
+    const panel=document.querySelector('#questionScroll');panel.scrollTop=panel.scrollHeight;
+    const image=panel.querySelectorAll('img')[3],rect=image.getBoundingClientRect(),area=panel.getBoundingClientRect();
+    const sample={left:Math.ceil(rect.x)+12,top:Math.floor(rect.bottom)-100,width:160,height:70};
+    return {sample,outputTop:innerHeight+sample.top-area.y-panel.clientTop+panel.scrollTop-panel.clientHeight};
+  });
+  await new Promise(resolve=>setTimeout(resolve,100));
+  const expectedLast=await sharp(await quiz.screenshot()).extract(lastSample.sample).png().toBuffer();
+  await quiz.evaluate(()=>{document.querySelector('#questionScroll').scrollTop=180;});
+  await new Promise(resolve=>setTimeout(resolve,100));
+  const debugState=await quiz.evaluate(()=>{
+    const panel=document.querySelector('#questionScroll');window.__debugScrolls=0;panel.addEventListener('scroll',()=>window.__debugScrolls++);
+    return {top:panel.scrollTop,html:document.querySelector('#questionContent').innerHTML,height:panel.scrollHeight,viewport:panel.clientHeight};
+  });
+  const debugBefore=requests.length;
+  const command=await worker.send('Runtime.evaluate',{expression:"globalThis.__capturePageCommand('capture-page')",awaitPromise:true,returnByValue:true});
+  if(command.exceptionDetails)throw new Error('Page capture shortcut handler failed');
+  await until(async()=>requests.length>debugBefore||await quiz.evaluate(()=>window.__debugScrolls>1),'debug exam begins scrolling');
+  if(requests.length>debugBefore)throw new Error('Real debug exam sent option captions as a complete text question instead of capturing the code');
+  await expandCompactFailure(session);await until(async()=>(await text()).includes('允许本次上传'),'real debug exam upload consent');
+  const debugAfter=await quiz.evaluate(()=>({top:document.querySelector('#questionScroll').scrollTop,html:document.querySelector('#questionContent').innerHTML,scrolls:window.__debugScrolls}));
+  if(debugAfter.top!==debugState.top||debugAfter.html!==debugState.html||debugAfter.scrolls<3||requests.length!==debugBefore)throw new Error('Real debug exam did not scroll, restore, or preserve upload consent');
+  await click('允许本次上传');await until(async()=>(await text()).includes('答案 D'),'real debug exam answer');
+  const debugImage=await reconstruct(requests.at(-1)),debugSize=await sharp(debugImage).metadata();
+  if(debugSize.height!==768+debugState.height-debugState.viewport)throw new Error('Real debug exam lost offscreen question content');
+  const actualLast=await sharp(debugImage).extract({...lastSample.sample,top:lastSample.outputTop}).png().toBuffer();
+  if(!(await raw(actualLast)).equals(await raw(expectedLast)))throw new Error('Last code option differs from the native browser pixels');
+  console.log(`Scroll smoke: actual debug-exam.html via capture-page shortcut, label/image siblings, ${debugSize.width}x${debugSize.height}, last code lines pixel-exact, consent and reading position preserved`);
+  // The same UI's text options also live beside their labels. They must carry
+  // the complete prompt and answer bodies, without a screenshot fallback.
+  await quiz.reload({waitUntil:'networkidle0'});await quiz.select('#scenarioSelect','literature');
+  const textBefore=requests.length;await trigger();await until(async()=>requests.length>textBefore,'real debug exam text question');
+  const textPayload=JSON.stringify(requests[textBefore]);
+  if(!textPayload.includes('下列对文学名著的表述')||!textPayload.includes('诸葛亮')||textPayload.includes('image_url'))throw new Error('Real debug exam text prompt/options were omitted or unnecessarily captured');
+  await until(async()=>(await text()).includes('答案 D'),'real debug exam text answer');
+  console.log('Scroll smoke: actual debug-exam.html text option bodies and full prompt sent without images');
   await quiz.setViewport({width:1000,height:700,deviceScaleFactor:1});
   // Cancellation must restore both the document and the inner panel, even
   // while a native screenshot is awaiting its rate-limit slot.
