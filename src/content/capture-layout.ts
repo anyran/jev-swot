@@ -30,7 +30,7 @@ export class CaptureLayout {
     for (let attempt = 0; this.dirty; attempt++) {
       check();
       if (this.disposed) throw new Error("截图任务已关闭。");
-      if (attempt >= 3) throw new Error("页面结构持续变化，请等待加载完成后重试。");
+      if (attempt >= 6) throw new Error("检测到页面持续更新（可能是倒计时或动画），暂时无法稳定截图。请暂停更新后重试，或框选当前可见题目。");
       this.dirty = false;
       const roots: Array<Document | ShadowRoot> = [document], fixed: Element[] = [];
       let start = performance.now();

@@ -176,12 +176,13 @@ function visibleText(element: Element, clip?: { x: number; y: number; width: num
   return cleanText(element.getAttribute("aria-label") || element.getAttribute("title") || "");
 }
 
-function visibleTextExcept(element: Element, excluded: Element[], clip?: { x: number; y: number; width: number; height: number }): string {
+function visibleTextExcept(element: Element, excluded: Element[], clip?: { x: number; y: number; width: number; height: number }, firstOnly = false): string {
   const pieces: string[] = [];
   for (const node of textNodesIncludingOpenShadowRoots(element)) {
     const parent = composedTextParent(node);
     if (!parent || excluded.some((candidate) => candidate !== element && composedContains(candidate, parent)) || isExcluded(parent) || !visible(parent) || !textIntersects(node, clip)) continue;
-    const value = node.textContent?.trim(); if (value) pieces.push(value);
+    const value = node.textContent?.trim();
+    if (value) { if (firstOnly) return cleanText(value); pieces.push(value); }
   }
   return cleanText(pieces.join("\n"));
 }
@@ -206,7 +207,8 @@ export function findQuestionContainer(start: Element): Element {
       const optionRoots = queryComposedAll(current, OPTION_NODES);
       // Labels and an options-list caption are not a question stem. Keep
       // climbing until the prompt (text, accessible label or image) is included.
-      if (visibleTextExcept(current, optionRoots).trim() || questionCaption(current) ||
+      // Only existence matters here: stop at the first visible prompt fragment.
+      if (visibleTextExcept(current, optionRoots, undefined, true) || questionCaption(current) ||
           visualsWithin(current).some(image => !optionRoots.some(option => composedContains(option, image)))) return current;
     }
     const score = Math.min(text.length, 1000) / 100 + Math.min(controls, 8) * 8 + Math.min(lists, 8) * 2 + Math.min(images, 4) * 2 - depth - oversize;

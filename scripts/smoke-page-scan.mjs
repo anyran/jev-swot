@@ -34,17 +34,26 @@ try {
     window.getComputedStyle = nativeStyle;
     return { nodes: [...document.querySelectorAll("*")].reduce((count, node) => count + 1 + (node.shadowRoot?.querySelectorAll("*").length ?? 0), 0), questions: questions.length, milliseconds: Math.round(ms), computedStyleCalls: styles, eventLoopTicks: ticks, longestTaskMs: Math.round(Math.max(0, ...tasks)) };
   });
-  const stats = await measure();
-  assert.equal(stats.questions, 300); assert.ok(stats.eventLoopTicks > 2, "large scans must allow other tasks to run");
-  console.log("page scan:", JSON.stringify(stats));
+  const scanBudget = Number(process.env.JEV_SCAN_BUDGET_MS ?? 500);
+  assert.ok(Number.isFinite(scanBudget) && scanBudget > 0, "JEV_SCAN_BUDGET_MS must be positive");
+  const measureBatch = async name => {
+    const samples = [];
+    for (let run = 0; run < 3; run++) {
+      const stats = await measure(); samples.push(stats);
+      assert.equal(stats.questions, 300);
+      assert.ok(stats.eventLoopTicks > 2, "large scans must allow other tasks to run");
+    }
+    const median = samples.map(s => s.milliseconds).sort((a,b) => a-b)[1];
+    console.log(name + ":", JSON.stringify({samples, medianMilliseconds:median, budgetMilliseconds:scanBudget}));
+    assert.ok(median < scanBudget, `${name}: median ${median}ms exceeds ${scanBudget}ms budget`);
+  };
+  await measureBatch("page scan");
   await page.evaluate(() => {
     document.querySelectorAll("section").forEach((section, i) => {
       if (i % 2 === 0) { const shadow = section.attachShadow({ mode: "open" }); while (section.firstChild) shadow.append(section.firstChild); }
     });
   });
-  const shadowStats = await measure();
-  assert.equal(shadowStats.questions, 300); assert.ok(shadowStats.eventLoopTicks > 2);
-  console.log("page scan with 150 open shadow roots:", JSON.stringify(shadowStats));
+  await measureBatch("page scan with 150 open shadow roots");
 
   await page.exposeFunction("captureNative", async () => "data:image/png;base64," + await page.screenshot({ encoding: "base64", type: "png" }));
   const captureCosts = await page.evaluate(async () => {

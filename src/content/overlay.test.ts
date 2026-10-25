@@ -436,3 +436,15 @@ it("allows manual entry when oversized automatic details are unavailable", () =>
   expect(retry).toHaveBeenCalledWith(expect.objectContaining({ source: "user-edited", stem: "手工输入的问题", options: [{ id: "option_1", label: "A", text: "甲" }, { id: "option_2", label: "B", text: "乙" }], warnings: [] }));
   overlay.dismiss();
 });
+
+it("keeps an absent question absent while editing and submits an explicit new question", () => {
+  const retry = vi.fn(), overlay = new ResultOverlay(retry, vi.fn(), vi.fn(), vi.fn());
+  overlay.show({ ok: false, code: "SNAPSHOT_RELEASED", message: "截图已释放", recoverable: true });
+  toggleDetails(overlay);
+  expect((overlay as unknown as { question?: ExtractedQuestion }).question).toBeUndefined();
+  shadow(overlay).querySelector<HTMLTextAreaElement>("#stem")!.value = "选择偶数";
+  shadow(overlay).querySelector<HTMLTextAreaElement>("#options")!.value = "A. 3\nB. 4";
+  shadow(overlay).querySelector<HTMLElement>('[data-action="retry"]')!.click();
+  expect(retry).toHaveBeenCalledWith(expect.objectContaining({ source: "user-edited", stem: "选择偶数", options: expect.arrayContaining([expect.objectContaining({label:"B",text:"4"})]) }));
+  overlay.dismiss();
+});

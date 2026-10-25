@@ -22,3 +22,19 @@ it("includes open shadow blockers and supports cancellation while indexing", asy
   host.className = "changed";
   await expect(layout.blockers(() => { throw new Error("cancelled"); })).rejects.toThrow("cancelled");
 });
+
+it("tolerates a short burst of page changes but bounds continuous updates", async () => {
+  document.body.innerHTML = '<div id="changing"></div>';
+  const node = document.querySelector("#changing")!;
+  const native = window.getComputedStyle.bind(window); let updates = 0;
+  vi.spyOn(window, "getComputedStyle").mockImplementation(element => {
+    if (element === node && updates++ < 4) node.setAttribute("data-tick", String(updates));
+    return native(element);
+  });
+  await expect(create().blockers(() => {})).resolves.toEqual([]);
+  vi.mocked(window.getComputedStyle).mockImplementation(element => {
+    if (element === node) node.setAttribute("data-tick", String(++updates));
+    return native(element);
+  });
+  await expect(create().blockers(() => {})).rejects.toThrow("框选当前可见题目");
+});
