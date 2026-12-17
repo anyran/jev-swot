@@ -7,7 +7,7 @@ const VISUAL_CUE = /(?:如图|下图|图中|曲线|折线|柱状|散点|阴影|�
 const MULTIPLE_CUE = /(?:多选|可多选|选择所有|所有正确|select all|multiple choice)/i;
 const SINGLE_CUE = /(?:单选|只能选择一项|判断题|single choice|true or false)/i;
 function readCache(observer?: MutationObserver) {
-  return { styles: new WeakMap<Element, CSSStyleDeclaration>(), rects: new WeakMap<Element, DOMRect>(), excluded: new WeakMap<Element, boolean>(), queries: new WeakMap<Element, Map<string, Element[]>>(), hosts: new WeakMap<Element | ShadowRoot, Element[]>(), texts: new WeakMap<Element, Text[]>(), values: new WeakMap<Element, string>(), observer };
+  return { confirmedGroups: new WeakSet<Element>(), styles: new WeakMap<Element, CSSStyleDeclaration>(), rects: new WeakMap<Element, DOMRect>(), excluded: new WeakMap<Element, boolean>(), queries: new WeakMap<Element, Map<string, Element[]>>(), hosts: new WeakMap<Element | ShadowRoot, Element[]>(), texts: new WeakMap<Element, Text[]>(), values: new WeakMap<Element, string>(), observer };
 }
 let reads: ReturnType<typeof readCache> | undefined;
 function inReadCache<T>(cache: ReturnType<typeof readCache>, action: () => T): T {
@@ -192,6 +192,9 @@ export function findQuestionContainer(start: Element): Element {
   let best = start;
   let bestScore = -Infinity;
   for (let depth = 0; current && depth < 8; depth++, current = composedParent(current)) {
+    // Sibling options share the same prompt. Reuse only definite matches,
+    // never the depth-dependent fallback score or the starting node.
+    if (depth > 0 && reads?.confirmedGroups.has(current)) return current;
     if (isExcluded(current)) continue;
     const text = visibleText(current);
     const controls = queryComposedAll(current, "input[type=radio],input[type=checkbox]").length;
@@ -209,7 +212,10 @@ export function findQuestionContainer(start: Element): Element {
       // climbing until the prompt (text, accessible label or image) is included.
       // Only existence matters here: stop at the first visible prompt fragment.
       if (visibleTextExcept(current, optionRoots, undefined, true) || questionCaption(current) ||
-          visualsWithin(current).some(image => !optionRoots.some(option => composedContains(option, image)))) return current;
+          visualsWithin(current).some(image => !optionRoots.some(option => composedContains(option, image)))) {
+        reads?.confirmedGroups.add(current);
+        return current;
+      }
     }
     const score = Math.min(text.length, 1000) / 100 + Math.min(controls, 8) * 8 + Math.min(lists, 8) * 2 + Math.min(images, 4) * 2 - depth - oversize;
     if (text.length >= 10 && score > bestScore) { best = current; bestScore = score; }
@@ -276,12 +282,19 @@ export async function extractPageQuestions(root: Element = document.body, scroll
   observer.observe(root, { subtree: true, childList: true, characterData: true, attributes: true });
   const scan = pageQuestions(root, scrollOffset);
   try {
+    // Nested timers incur a minimum delay per slice. Yield directly to the
+    // browser when supported so input and paint can run without that delay.
+    const scheduler = (globalThis as { scheduler?: { postTask?: (callback: () => void) => Promise<void> } }).scheduler;
     let sliceStart = performance.now();
     for (;;) {
       if (signal?.aborted) throw new DOMException("已取消页面扫描。", "AbortError");
       const step = inReadCache(cache, () => scan.next());
       if (step.done) return step.value;
-      if (performance.now() - sliceStart >= 6) { await new Promise<void>(resolve => setTimeout(resolve, 0)); sliceStart = performance.now(); }
+      if (performance.now() - sliceStart >= 6) {
+        if (scheduler?.postTask) await scheduler.postTask(() => {});
+        else await new Promise<void>(resolve => setTimeout(resolve, 0));
+        sliceStart = performance.now();
+      }
     }
   } finally { observer.disconnect(); }
 }
