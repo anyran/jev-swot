@@ -26,7 +26,9 @@ const extensionPath = fileURLToPath(new URL("../dist/", import.meta.url)), userD
 const smokeExtensionRoot = await mkdtemp(join(tmpdir(), "jev-swot-smoke-extension-"));
 const smokeExtensionPath = join(smokeExtensionRoot, "extension");
 await cp(extensionPath, smokeExtensionPath, { recursive: true });
-const smokeChromeArgs = ["--no-sandbox", "--disable-dev-shm-usage", "--disable-crash-reporter"];
+// captureVisibleTab reads the native tab surface. Keep DOM coordinates on
+// that same surface, including in headed macOS Chrome with window decorations.
+const smokeChromeArgs = ["--window-size=1100,850", "--no-sandbox", "--disable-dev-shm-usage", "--disable-crash-reporter"];
 const smokeManifestPath = join(smokeExtensionPath, "manifest.json");
 const smokeManifest = JSON.parse(await readFile(smokeManifestPath, "utf8"));
 // Grant native screenshot permission only in this isolated test copy.
@@ -35,7 +37,7 @@ smokeManifest.host_permissions = [...new Set([...(smokeManifest.host_permissions
 await writeFile(smokeManifestPath, `${JSON.stringify(smokeManifest, null, 2)}\n`);
 let browser, server, frameServer;
 try {
-  browser = await puppeteer.launch({ executablePath, headless: smokeHeadless, userDataDir, enableExtensions: true, args: smokeChromeArgs });
+  browser = await puppeteer.launch({ executablePath, headless: smokeHeadless, defaultViewport: null, userDataDir, enableExtensions: true, args: smokeChromeArgs });
   await browser.installExtension(smokeExtensionPath);
   let target;
   try {
@@ -475,7 +477,7 @@ try {
   if (!multiple?.ok || multiple.probability?.mode !== "independent-selection" || multiple.probability.options.length !== 2) throw new Error(`Multiple-choice Noul smoke returned an invalid response: ${JSON.stringify(multiple)}`);
   if (!multipleJevTargetsExplicit) throw new Error("Multiple-choice Noul request did not identify each target option without embedding option text");
   await browser.close();
-  browser = await puppeteer.launch({ executablePath, headless: smokeHeadless, userDataDir, enableExtensions: true, args: smokeChromeArgs });
+  browser = await puppeteer.launch({ executablePath, headless: smokeHeadless, defaultViewport: null, userDataDir, enableExtensions: true, args: smokeChromeArgs });
   await browser.installExtension(smokeExtensionPath);
   await browser.waitForTarget((item) => item.type() === "service_worker" && item.url().includes("assets/background.js"), { timeout: 15_000 });
   const restartedPage = await browser.newPage();

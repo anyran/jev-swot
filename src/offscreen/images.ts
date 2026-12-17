@@ -53,6 +53,13 @@ function validateImageSize(width: number, height: number) {
   if (width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION || width * height > MAX_IMAGE_PIXELS) throw new Error("题目原图超过识别容量；页面保持原样，请分段识别。");
 }
 
+function checkCaptureBounds(rect: DOMRectLike, width: number, height: number, surface: "源图" | "画布") {
+  const right = rect.x + rect.width, bottom = rect.y + rect.height;
+  if (right > width || bottom > height) {
+    throw new Error(`滚动截图区域越界（${surface} ${width}×${height}，区域右下角 ${right}, ${bottom}），请重新识别。`);
+  }
+}
+
 /** Stitch browser screenshots at their native pixel scale; never fetch page images. */
 export async function stitchScrollImages(pieces: ScrollCapturePiece[], width: number, height: number, viewportWidth: number): Promise<StitchedImage> {
   if (!pieces.length || pieces.length > 100 || ![width, height, viewportWidth].every(value => Number.isFinite(value) && value > 0)) throw new Error("滚动截图数据无效。");
@@ -79,7 +86,8 @@ export async function stitchScrollImages(pieces: ScrollCapturePiece[], width: nu
         return { x, y, width: Math.round((rect.x + rect.width) * scale) - x, height: Math.round((rect.y + rect.height) * scale) - y };
       };
       const source = pixels(piece.sourceRect), target = pixels(piece.targetRect);
-      if (source.x + source.width > bitmap.width || source.y + source.height > bitmap.height || target.x + target.width > canvas.width || target.y + target.height > canvas.height) throw new Error("滚动截图区域越界，请重新识别。");
+      checkCaptureBounds(source, bitmap.width, bitmap.height, "源图");
+      checkCaptureBounds(target, canvas.width, canvas.height, "画布");
       canvas.getContext("2d")!.drawImage(bitmap, source.x, source.y, source.width, source.height, target.x, target.y, target.width, target.height);
     } finally { bitmap.close(); }
   }
@@ -96,7 +104,7 @@ async function stitchTiledScrollImages(pieces: ScrollCapturePiece[], width: numb
   };
   const segments = pieces.map(piece => {
     const source = pixels(piece.sourceRect), target = pixels(piece.targetRect);
-    if (target.x + target.width > width || target.y + target.height > height) throw new Error("滚动截图区域越界，请重新识别。");
+    checkCaptureBounds(target, width, height, "画布");
     return { ...piece, source, target };
   });
   const previewScale = Math.min(1, 1600 / Math.max(width, height));
@@ -125,7 +133,7 @@ async function stitchTiledScrollImages(pieces: ScrollCapturePiece[], width: numb
         }
         const bitmap = entry.bitmap;
         if (Math.abs(bitmap.width / viewportWidth - scale) > 0.001) throw new Error("截图期间页面缩放发生变化，请重新识别。");
-        if (segment.source.x + segment.source.width > bitmap.width || segment.source.y + segment.source.height > bitmap.height) throw new Error("滚动截图区域越界，请重新识别。");
+        checkCaptureBounds(segment.source, bitmap.width, bitmap.height, "源图");
         const ratioX = segment.source.width / segment.target.width, ratioY = segment.source.height / segment.target.height;
         context.drawImage(bitmap, segment.source.x + (left - segment.target.x) * ratioX, segment.source.y + (top - segment.target.y) * ratioY, (right - left) * ratioX, (bottom - top) * ratioY, left - rect.x, top - rect.y, right - left, bottom - top);
       }

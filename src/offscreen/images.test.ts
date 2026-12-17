@@ -50,7 +50,16 @@ describe("foreground screenshot stitching", () => {
   });
   it("rejects out-of-bounds segments and closes their bitmap", async () => {
     const { close } = setup();
-    await expect(stitchScrollImages([{ imageDataUrl: "data:image/png;base64,bad", sourceRect: { x: 0, y: 600, width: 1000, height: 300 }, targetRect: { x: 0, y: 0, width: 1000, height: 300 } }], 1000, 300, 1000)).rejects.toThrow("区域越界");
+    await expect(stitchScrollImages([{ imageDataUrl: "data:image/png;base64,bad", sourceRect: { x: 0, y: 600, width: 1000, height: 300 }, targetRect: { x: 0, y: 0, width: 1000, height: 300 } }], 1000, 300, 1000)).rejects.toThrow("区域越界（源图 2000×1400，区域右下角 2000, 1800）");
+    expect(close).toHaveBeenCalledOnce();
+  });
+  it("distinguishes canvas overflow from a valid source crop", async () => {
+    const { drawImage, close } = setup();
+    const sourceRect = { x: 0, y: 0, width: 1000, height: 300 };
+    await expect(stitchScrollImages([{
+      imageDataUrl: "data:image/png;base64,bad", sourceRect, targetRect: { ...sourceRect, y: 1 }
+    }], 1000, 300, 1000)).rejects.toThrow("画布 2000×600，区域右下角 2000, 602");
+    expect(drawImage).not.toHaveBeenCalled();
     expect(close).toHaveBeenCalledOnce();
   });
   it.each([13000, 35000])("keeps native tiles for %i CSS pixels without allocating a giant canvas", async (height) => {
