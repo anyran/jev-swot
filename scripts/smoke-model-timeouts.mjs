@@ -57,11 +57,12 @@ try {
   await options.waitForFunction(async () => (await chrome.scripting.getRegisteredContentScripts()).some(s => s.id === "jev-swot-content"));
   await options.reload({ waitUntil: "networkidle0" });
   await options.waitForFunction(() => document.querySelector('[name="requestTimeoutSeconds"]')?.value === "180");
-  await options.focus('[name="requestTimeoutSeconds"]');
-  await options.keyboard.down(process.platform === "darwin" ? "Meta" : "Control");
-  await options.keyboard.press("A");
-  await options.keyboard.up(process.platform === "darwin" ? "Meta" : "Control");
-  await options.type('[name="requestTimeoutSeconds"]', "240");
+  // Clear the number field without relying on OS-specific select-all shortcuts.
+  const timeoutField = '[name="requestTimeoutSeconds"]';
+  await options.$eval(timeoutField, input => { input.value = ""; });
+  await options.type(timeoutField, "240");
+  const entered = await options.$eval(timeoutField, input => input.value);
+  if (entered !== "240") throw new Error(`Unexpected timeout input: ${entered}`);
   await options.click('button[type="submit"]');
   await options.waitForFunction(async () => (await chrome.storage.local.get("settings")).settings.llm.requestTimeoutSeconds === 240);
   await options.reload({ waitUntil: "networkidle0" });
