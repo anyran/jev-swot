@@ -28,7 +28,9 @@ manifest.host_permissions = [...new Set([...manifest.host_permissions,...manifes
 await writeFile(manifestPath,JSON.stringify(manifest));
 let browser,server;
 try {
-  browser = await puppeteer.launch({executablePath,headless:process.platform!=="darwin",userDataDir:join(root,"profile"),enableExtensions:true,args:["--no-sandbox","--disable-dev-shm-usage","--disable-crash-reporter"]});
+  // In headed macOS Chrome, captureVisibleTab can clip an emulated viewport
+  // to the physical window. Use headless Chrome for fixed-size pixel checks.
+  browser = await puppeteer.launch({executablePath,headless:true,userDataDir:join(root,"profile"),enableExtensions:true,args:["--no-sandbox","--disable-dev-shm-usage","--disable-crash-reporter"]});
   await browser.installExtension(extension);
   const target = await browser.waitForTarget(target=>target.type()==="service_worker"&&target.url().includes("background.js"),{timeout:60000});
   const worker = await target.createCDPSession(), requests=[], reviews=[], heldReviews=[];

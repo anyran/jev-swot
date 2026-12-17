@@ -43,7 +43,9 @@ const server = createServer(async (request, response) => {
 try {
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   const origin = `http://127.0.0.1:${server.address().port}`;
-  browser = await puppeteer.launch({ executablePath, headless: process.platform !== "darwin", userDataDir: join(root, "profile"), enableExtensions: true, args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-crash-reporter"] });
+  // In headed macOS Chrome, captureVisibleTab can clip an emulated viewport
+  // to the physical window. Use headless Chrome for fixed-size pixel checks.
+  browser = await puppeteer.launch({ executablePath, headless: true, userDataDir: join(root, "profile"), enableExtensions: true, args: ["--no-sandbox", "--disable-dev-shm-usage", "--disable-crash-reporter"] });
   await browser.installExtension(extension);
   // Never attach a debugger to the worker: doing so would mask idle shutdown.
   const worker = await browser.waitForTarget(t => t.type() === "service_worker" && t.url().includes("background.js"));
